@@ -34,13 +34,14 @@ import {
   regenerateDubApi,
   retranslateCueApi,
   saveJobCues,
-  uploadJobToYouTubeApi,
+  uploadJobToYouTubeStreamApi,
 } from "@/lib/api";
 import type {
   GeminiVoice,
   SermonJob,
   SubtitleCue,
   YouTubeStatus,
+  YouTubeUploadProgress,
   YouTubeUploadResult,
 } from "@/lib/types";
 import { useAuth } from "./AuthContext";
@@ -121,7 +122,7 @@ export function ReviewEditor({
   onJobUpdated,
 }: ReviewEditorProps) {
   const { t } = useLanguage();
-  const { idToken } = useAuth();
+  const { idToken, getFreshIdToken } = useAuth();
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -144,6 +145,8 @@ export function ReviewEditor({
   const [ytStatus, setYtStatus] = useState<YouTubeStatus | null>(null);
   const [ytLoading, setYtLoading] = useState(false);
   const [ytUploading, setYtUploading] = useState(false);
+  const [ytProgress, setYtProgress] = useState<YouTubeUploadProgress | null>(null);
+  const [ytError, setYtError] = useState<string>("");
   const [ytTitle, setYtTitle] = useState(job.title || "Sermon Video");
   const [ytDescription, setYtDescription] = useState(
     `${job.title || "Sermon"}\n\nSubtitled & translated with Ijambo Studio (https://ijambo-studio.netlify.app).`
@@ -158,13 +161,18 @@ export function ReviewEditor({
     setCues(job.cues || []);
     setSelectedVoice(job.dub_voice || "Charon");
     setDubEnabled(Boolean(job.dub_audio_url));
+    setYtIncludeDub(Boolean(job.dub_audio_url));
+  }, [job.id, job.cues, job.dub_audio_url, job.dub_voice]);
+
+  useEffect(() => {
     setYtTitle(job.title || "Sermon Video");
     setYtDescription(
       `${job.title || "Sermon"}\n\nSubtitled & translated with Ijambo Studio (https://ijambo-studio.netlify.app).`
     );
-    setYtIncludeDub(Boolean(job.dub_audio_url));
     setYtResult(null);
-  }, [job.id, job.cues, job.dub_audio_url, job.dub_voice, job.title]);
+    setYtError("");
+    setYtProgress(null);
+  }, [job.id, job.title]);
 
   useEffect(() => {
     if (!idToken || readOnlyDemo) return;
@@ -359,17 +367,41 @@ export function ReviewEditor({
   };
 
   const handleUploadYouTube = async () => {
-    if (!idToken || readOnlyDemo) return;
+    if (readOnlyDemo) return;
+    const token = await getFreshIdToken();
+    if (!token) {
+      setYtError("Please sign in again before uploading to YouTube.");
+      return;
+    }
     setYtUploading(true);
+    setYtError("");
+    setYtResult(null);
+    setYtProgress({
+      percent: 3,
+      stage: "starting",
+      message: "Preparing video for YouTube upload...",
+    });
     setToast("");
     try {
-      const res = await uploadJobToYouTubeApi(idToken, job.id, {
-        title: ytTitle.trim() || job.title,
-        description: ytDescription.trim(),
-        privacy_status: ytPrivacy,
-        include_dub: ytIncludeDub && Boolean(job.dub_audio_url),
-        upload_rw_captions: ytUploadRw,
-        upload_en_captions: ytUploadEn,
+      const res = await uploadJobToYouTubeStreamApi(
+        token,
+        job.id,
+        {
+          title: ytTitle.trim() || job.title,
+          description: ytDescription.trim(),
+          privacy_status: ytPrivacy,
+          include_dub: ytIncludeDub && Boolean(job.dub_audio_url),
+          upload_rw_captions: ytUploadRw,
+          upload_en_captions: ytUploadEn,
+        },
+        (progress) => {
+          setYtProgress(progress);
+        }
+      );
+      setYtProgress({
+        percent: 100,
+        stage: "done",
+        message: "Upload complete!",
       });
       setYtResult(res);
       if (res.job) onJobUpdated?.(res.job);
@@ -377,7 +409,9 @@ export function ReviewEditor({
         `Uploaded to YouTube (${res.watch_url}) with ${res.captions_uploaded.join(" + ") || "video"}!`
       );
     } catch (err) {
-      setToast(err instanceof Error ? err.message : "YouTube upload failed.");
+      const msg = err instanceof Error ? err.message : "YouTube upload failed.";
+      setYtError(msg);
+      setToast(msg);
     } finally {
       setYtUploading(false);
     }
@@ -851,15 +885,49 @@ export function ReviewEditor({
                       )}
                       <span>
                         {ytUploading
-                          ? "Uploading Video & Subtitles to YouTube..."
+                          ? `Uploading to YouTube (${ytProgress?.percent ?? 0}%)...`
                           : "Upload Video & Subtitles to YouTube"}
                       </span>
                     </button>
 
+                    {ytUploading && ytProgress && (
+                      <div className="rounded-xl border border-gold-500/30 bg-obsidian-900/90 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="truncate font-semibold text-gold-200">
+                            {ytProgress.message}
+                          </span>
+                          <span className="shrink-0 font-mono font-bold text-gold-300">
+                            {ytProgress.percent}%
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-red-500 via-amber-400 to-gold-400 transition-all duration-300"
+                            style={{ width: `${Math.max(4, Math.min(100, ytProgress.percent))}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {ytError && (
+                      <div className="rounded-xl border border-red-500/40 bg-red-500/15 p-2.5 text-[11px] text-red-100 flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-red-400 mt-0.5" />
+                        <div className="min-w-0 break-words">
+                          <div className="font-bold text-red-200">YouTube Upload Failed</div>
+                          <div className="mt-0.5 text-red-100/90">{ytError}</div>
+                        </div>
+                      </div>
+                    )}
+
                     {(ytResult || job.youtube_url) && (
-                      <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-100 space-y-1">
+                      <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-100 space-y-1.5">
                         <div className="font-bold text-emerald-300">
                           Published to YouTube!
+                          {ytResult?.captions_uploaded && ytResult.captions_uploaded.length > 0 && (
+                            <span className="ml-1.5 font-normal text-emerald-200">
+                              (Subtitles: {ytResult.captions_uploaded.map((c) => c.toUpperCase()).join(", ")})
+                            </span>
+                          )}
                         </div>
                         <div className="flex flex-wrap gap-3">
                           <a
@@ -886,6 +954,18 @@ export function ReviewEditor({
                             </a>
                           )}
                         </div>
+                        {ytResult?.privacy_status &&
+                          ytResult?.requested_privacy_status &&
+                          ytResult.privacy_status !== ytResult.requested_privacy_status && (
+                            <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                              Note: YouTube set visibility to <strong>{ytResult.privacy_status}</strong> (requested {ytResult.requested_privacy_status}). You can change visibility in YouTube Studio.
+                            </div>
+                          )}
+                        {ytResult?.caption_warnings && ytResult.caption_warnings.length > 0 && (
+                          <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+                            Subtitle note: {ytResult.caption_warnings.join(" | ")}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import shutil
 import tempfile
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlencode
 
 from fastapi import (
@@ -454,13 +457,19 @@ def export_srt(
     )
 
 
-def _render_job_mp4_to_temp(job: SermonJob, include_dub: bool) -> tuple[str, str, str]:
+def _render_job_mp4_to_temp(
+    job: SermonJob,
+    include_dub: bool,
+    on_progress: Optional[Callable[[int, str, str], None]] = None,
+) -> tuple[str, str, str]:
     store = get_store()
     if not job.video_storage_path:
         raise HTTPException(status_code=404, detail="Video media file is no longer available.")
 
     work_dir = tempfile.mkdtemp(prefix=f"ijambo_export_{job.id}_")
     src_mp4 = os.path.join(work_dir, "source.mp4")
+    if on_progress:
+        on_progress(12, "downloading", "Fetching processed video from storage...")
     if not store.download_media_to_path(job.video_storage_path, src_mp4):
         shutil.rmtree(work_dir, ignore_errors=True)
         raise HTTPException(
@@ -470,6 +479,8 @@ def _render_job_mp4_to_temp(job: SermonJob, include_dub: bool) -> tuple[str, str
 
     dub_mp3: Optional[str] = None
     if include_dub and job.dub_storage_path:
+        if on_progress:
+            on_progress(18, "downloading_dub", "Fetching Ijambo Auto-Dub voiceover...")
         cand = os.path.join(work_dir, "dub_en.mp3")
         if store.download_media_to_path(job.dub_storage_path, cand):
             dub_mp3 = cand
@@ -480,6 +491,14 @@ def _render_job_mp4_to_temp(job: SermonJob, include_dub: bool) -> tuple[str, str
     out_filename = f"{safe_stem}_{suffix}.mp4"
     out_mp4 = os.path.join(work_dir, out_filename)
 
+    if on_progress:
+        on_progress(
+            24,
+            "rendering",
+            "Mixing Ijambo Auto-Dub into YouTube-ready MP4..."
+            if (include_dub and dub_mp3)
+            else "Preparing YouTube-ready MP4...",
+        )
     try:
         render_export_mp4(
             source_video_path=src_mp4,
@@ -665,12 +684,10 @@ def youtube_disconnect(user: AuthenticatedUser = Depends(get_current_user)):
     return {"disconnected": True}
 
 
-@app.post("/api/jobs/{job_id}/upload-youtube")
-def upload_job_to_youtube(
+def _prepare_youtube_upload_context(
     job_id: str,
-    req: YouTubeUploadRequest,
-    user: AuthenticatedUser = Depends(get_current_user),
-):
+    user: AuthenticatedUser,
+) -> tuple[SermonJob, str]:
     if not is_youtube_oauth_configured():
         raise HTTPException(
             status_code=400,
@@ -699,8 +716,67 @@ def upload_job_to_youtube(
     except Exception as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
-    work_dir, out_mp4, _ = _render_job_mp4_to_temp(job, include_dub=req.include_dub)
+    return job, access_token
+
+
+def _execute_youtube_upload(
+    job: SermonJob,
+    access_token: str,
+    req: YouTubeUploadRequest,
+    user: AuthenticatedUser,
+    emit: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    def _progress(
+        percent: int,
+        stage: str,
+        message: str,
+        bytes_uploaded: Optional[int] = None,
+        total_bytes: Optional[int] = None,
+    ) -> None:
+        if emit:
+            evt: Dict[str, Any] = {
+                "type": "progress",
+                "percent": max(0, min(100, int(percent))),
+                "stage": stage,
+                "message": message,
+            }
+            if bytes_uploaded is not None and total_bytes is not None:
+                evt["bytes_uploaded"] = bytes_uploaded
+                evt["total_bytes"] = total_bytes
+            emit(evt)
+
+    _progress(6, "authenticating", "Verified YouTube channel authorization...")
+
+    work_dir, out_mp4, _ = _render_job_mp4_to_temp(
+        job,
+        include_dub=req.include_dub,
+        on_progress=lambda pct, stg, msg: _progress(pct, stg, msg),
+    )
+    store = get_store()
     try:
+        file_size = os.path.getsize(out_mp4)
+        total_mb = file_size / (1024 * 1024)
+        _progress(
+            32,
+            "uploading_video",
+            f"Starting YouTube upload ({total_mb:.1f} MB)...",
+            bytes_uploaded=0,
+            total_bytes=file_size,
+        )
+
+        def _on_yt_chunk(uploaded: int, total: int) -> None:
+            frac = (uploaded / total) if total > 0 else 1.0
+            pct = 32 + int(round(frac * 54))  # 32% -> 86%
+            up_mb = uploaded / (1024 * 1024)
+            tot_mb = total / (1024 * 1024)
+            _progress(
+                pct,
+                "uploading_video",
+                f"Uploading video to YouTube ({up_mb:.1f} / {tot_mb:.1f} MB)...",
+                bytes_uploaded=uploaded,
+                total_bytes=total,
+            )
+
         upload_res = upload_video_to_youtube(
             access_token=access_token,
             video_path=out_mp4,
@@ -709,12 +785,14 @@ def upload_job_to_youtube(
             or f"{job.title}\n\nSubtitled & translated with Ijambo Studio (https://ijambo-studio.netlify.app).",
             privacy_status=req.privacy_status,
             tags=req.tags or ["Ijambo Studio", "Sermon", "Kinyarwanda", "Gospel"],
+            on_progress=_on_yt_chunk,
         )
         video_id = upload_res["video_id"]
-        captions_uploaded = []
-        caption_warnings = []
+        captions_uploaded: List[str] = []
+        caption_warnings: List[str] = []
 
-        if req.upload_rw_captions and job.cues:
+        if req.should_upload_rw and job.cues:
+            _progress(90, "uploading_captions", "Attaching Kinyarwanda (.SRT) subtitle track...")
             ok, info = upload_caption_to_youtube(
                 access_token=access_token,
                 video_id=video_id,
@@ -727,7 +805,8 @@ def upload_job_to_youtube(
             else:
                 caption_warnings.append(f"rw: {info}")
 
-        if req.upload_en_captions and job.cues:
+        if req.should_upload_en and job.cues:
+            _progress(95, "uploading_captions", "Attaching English (.SRT) subtitle track...")
             ok, info = upload_caption_to_youtube(
                 access_token=access_token,
                 video_id=video_id,
@@ -745,6 +824,7 @@ def upload_job_to_youtube(
             job.youtube_url = upload_res["watch_url"]
             store.save_job(job)
 
+        _progress(100, "done", "Upload complete!")
         return {
             **upload_res,
             "captions_uploaded": captions_uploaded,
@@ -752,11 +832,78 @@ def upload_job_to_youtube(
             "include_dub": req.include_dub,
             "job": job.model_dump(),
         }
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.post("/api/jobs/{job_id}/upload-youtube")
+def upload_job_to_youtube(
+    job_id: str,
+    req: YouTubeUploadRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    job, access_token = _prepare_youtube_upload_context(job_id, user)
+    try:
+        return _execute_youtube_upload(job=job, access_token=access_token, req=req, user=user)
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("YouTube upload failed for job %s", job_id)
         raise HTTPException(status_code=502, detail=f"YouTube upload failed: {exc}")
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.post("/api/jobs/{job_id}/upload-youtube/stream")
+async def upload_job_to_youtube_stream(
+    job_id: str,
+    req: YouTubeUploadRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    job, access_token = _prepare_youtube_upload_context(job_id, user)
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+
+    def _emit(evt: Dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, evt)
+
+    def _worker() -> None:
+        try:
+            result = _execute_youtube_upload(
+                job=job,
+                access_token=access_token,
+                req=req,
+                user=user,
+                emit=_emit,
+            )
+            _emit({"type": "done", "result": result})
+        except HTTPException as exc:
+            _emit({"type": "error", "detail": str(exc.detail)})
+        except Exception as exc:
+            logger.exception("YouTube streaming upload failed for job %s", job_id)
+            _emit({"type": "error", "detail": f"YouTube upload failed: {exc}"})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    async def _event_gen():
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=12.0)
+            except asyncio.TimeoutError:
+                yield json.dumps({"type": "heartbeat"}) + "\n"
+                continue
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------- Stripe Live Billing ----------------

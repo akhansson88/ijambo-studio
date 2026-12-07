@@ -19,6 +19,7 @@ interface AuthContextValue {
   profile: UserProfile | null;
   jobs: SermonJob[];
   idToken: string | null;
+  getFreshIdToken: () => Promise<string | null>;
   loading: boolean;
   refreshAccount: () => Promise<void>;
   signInEmail: (email: string, password: string) => Promise<void>;
@@ -33,6 +34,7 @@ const AuthContext = createContext<AuthContextValue>({
   profile: null,
   jobs: [],
   idToken: null,
+  getFreshIdToken: async () => null,
   loading: true,
   refreshAccount: async () => {},
   signInEmail: async () => {},
@@ -89,6 +91,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [firebaseUser, loadAccount]);
 
+  const getFreshIdToken = useCallback(async (): Promise<string | null> => {
+    if (!firebaseUser) return idToken;
+    try {
+      const fresh = await firebaseUser.getIdToken();
+      if (fresh !== idToken) setIdToken(fresh);
+      return fresh;
+    } catch {
+      return idToken;
+    }
+  }, [firebaseUser, idToken]);
+
   const signInEmail = async (email: string, password: string) => {
     const auth = getFirebaseAuth();
     if (!auth) throw new Error("Firebase Auth is not configured yet.");
@@ -123,6 +136,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         jobs,
         idToken,
+        getFreshIdToken,
         loading,
         refreshAccount,
         signInEmail,

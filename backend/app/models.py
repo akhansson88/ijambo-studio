@@ -163,5 +163,24 @@ class YouTubeUploadRequest(BaseModel):
     description: Optional[str] = None
     privacy_status: str = "unlisted"  # "private" | "unlisted" | "public"
     include_dub: bool = True
-    upload_rw_subtitles: bool = True
-    upload_en_subtitles: bool = True
+    upload_rw_captions: Optional[bool] = None
+    upload_en_captions: Optional[bool] = None
+    upload_rw_subtitles: Optional[bool] = None
+    upload_en_subtitles: Optional[bool] = None
+    tags: Optional[List[str]] = None
+
+    @property
+    def should_upload_rw(self) -> bool:
+        if self.upload_rw_captions is not None:
+            return self.upload_rw_captions
+        if self.upload_rw_subtitles is not None:
+            return self.upload_rw_subtitles
+        return True
+
+    @property
+    def should_upload_en(self) -> bool:
+        if self.upload_en_captions is not None:
+            return self.upload_en_captions
+        if self.upload_en_subtitles is not None:
+            return self.upload_en_subtitles
+        return True

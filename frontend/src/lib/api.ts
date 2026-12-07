@@ -8,6 +8,7 @@ import type {
   UserProfile,
   YouTubeStatus,
   YouTubeUploadPayload,
+  YouTubeUploadProgress,
   YouTubeUploadResult,
 } from "./types";
 
@@ -325,4 +326,86 @@ export async function uploadJobToYouTubeApi(
     },
     idToken
   );
+}
+
+export async function uploadJobToYouTubeStreamApi(
+  idToken: string,
+  jobId: string,
+  payload: YouTubeUploadPayload,
+  onProgress?: (progress: YouTubeUploadProgress) => void
+): Promise<YouTubeUploadResult> {
+  const res = await fetch(`${API_BASE}/api/jobs/${jobId}/upload-youtube/stream`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    let msg = `YouTube upload failed (${res.status})`;
+    try {
+      const data = await res.json();
+      msg = data.detail || data.message || msg;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(msg);
+  }
+
+  if (!res.body) {
+    throw new Error("Streaming response unavailable from server.");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalResult: YouTubeUploadResult | null = null;
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let evt: Record<string, unknown>;
+    try {
+      evt = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (evt.type === "progress") {
+      onProgress?.({
+        percent: Number(evt.percent ?? 0),
+        stage: String(evt.stage ?? "uploading"),
+        message: String(evt.message ?? "Uploading to YouTube..."),
+        bytes_uploaded:
+          typeof evt.bytes_uploaded === "number" ? evt.bytes_uploaded : undefined,
+        total_bytes:
+          typeof evt.total_bytes === "number" ? evt.total_bytes : undefined,
+      });
+    } else if (evt.type === "error") {
+      throw new Error(String(evt.detail || "YouTube upload failed."));
+    } else if (evt.type === "done" && evt.result) {
+      finalResult = evt.result as YouTubeUploadResult;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+
+  if (!finalResult) {
+    throw new Error("YouTube upload stream ended unexpectedly before completion.");
+  }
+  return finalResult;
 }

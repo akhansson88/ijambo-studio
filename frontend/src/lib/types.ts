@@ -86,10 +86,20 @@ export interface YouTubeUploadPayload {
   tags?: string[];
 }
 
+export interface YouTubeUploadProgress {
+  percent: number;
+  stage: string;
+  message: string;
+  bytes_uploaded?: number;
+  total_bytes?: number;
+}
+
 export interface YouTubeUploadResult {
   video_id: string;
   watch_url: string;
   studio_url: string;
+  privacy_status?: string;
+  requested_privacy_status?: string;
   captions_uploaded: string[];
   caption_warnings: string[];
   include_dub: boolean;

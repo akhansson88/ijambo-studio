@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import requests
@@ -163,6 +163,7 @@ def upload_video_to_youtube(
     description: str,
     privacy_status: str = "unlisted",
     tags: Optional[List[str]] = None,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, str]:
     """
     Upload MP4 video to the authenticated user's YouTube channel using
@@ -197,6 +198,10 @@ def upload_video_to_youtube(
         data=json.dumps(metadata).encode("utf-8"),
         timeout=30,
     )
+    if init_resp.status_code == 401:
+        raise RuntimeError(
+            "YouTube authorization expired or was revoked. Please click Disconnect and reconnect your YouTube channel."
+        )
     if init_resp.status_code not in (200, 201):
         raise RuntimeError(f"YouTube upload init failed ({init_resp.status_code}): {init_resp.text[:400]}")
 
@@ -204,32 +209,70 @@ def upload_video_to_youtube(
     if not upload_uri:
         raise RuntimeError("YouTube resumable upload did not return an upload Location URI.")
 
-    # Stream in chunks (8 MB chunks) for large sermon videos
-    chunk_size = 8 * 1024 * 1024
+    if on_progress:
+        on_progress(0, file_size)
+
+    # Stream in 2 MB chunks (multiple of 256 KiB as required by YouTube resumable uploads)
+    # so the UI receives smooth, real-time progress updates even on short/medium sermon clips.
+    chunk_size = 2 * 1024 * 1024
     video_data = None
     with open(video_path, "rb") as f:
         offset = 0
         while offset < file_size:
+            f.seek(offset)
             chunk = f.read(chunk_size)
             if not chunk:
                 break
             end_byte = offset + len(chunk) - 1
-            put_resp = requests.put(
-                upload_uri,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Length": str(len(chunk)),
-                    "Content-Range": f"bytes {offset}-{end_byte}/{file_size}",
-                    "Content-Type": "video/mp4",
-                },
-                data=chunk,
-                timeout=300,
-            )
+            put_resp = None
+            last_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    put_resp = requests.put(
+                        upload_uri,
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {offset}-{end_byte}/{file_size}",
+                            "Content-Type": "video/mp4",
+                        },
+                        data=chunk,
+                        timeout=300,
+                    )
+                    if put_resp.status_code in (200, 201, 308):
+                        break
+                    if put_resp.status_code in (500, 502, 503, 504) and attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    break
+                except requests.RequestException as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    raise RuntimeError(f"Network error during YouTube upload: {exc}") from exc
+
+            if put_resp is None:
+                raise RuntimeError(f"YouTube upload failed: {last_exc}")
+
             if put_resp.status_code in (200, 201):
                 video_data = put_resp.json()
+                if on_progress:
+                    on_progress(file_size, file_size)
                 break
             if put_resp.status_code == 308:
-                offset += len(chunk)
+                # Honor Google's Range header if present (e.g. "bytes=0-2097151")
+                rng = put_resp.headers.get("Range") or ""
+                if rng.startswith("bytes=") and "-" in rng:
+                    try:
+                        acked_end = int(rng.split("-", 1)[1])
+                        offset = acked_end + 1
+                    except ValueError:
+                        offset += len(chunk)
+                else:
+                    offset += len(chunk)
+                if on_progress:
+                    on_progress(min(offset, file_size), file_size)
                 continue
             raise RuntimeError(f"YouTube upload chunk failed ({put_resp.status_code}): {put_resp.text[:400]}")
 
@@ -237,10 +280,13 @@ def upload_video_to_youtube(
         raise RuntimeError("YouTube upload finished without returning a video ID.")
 
     vid = video_data["id"]
+    actual_privacy = (video_data.get("status") or {}).get("privacyStatus") or privacy_status
     return {
         "video_id": vid,
         "watch_url": f"https://youtu.be/{vid}",
         "studio_url": f"https://studio.youtube.com/video/{vid}/edit",
+        "privacy_status": actual_privacy,
+        "requested_privacy_status": privacy_status,
     }
 
 
@@ -276,17 +322,34 @@ def upload_caption_to_youtube(
         f"--{boundary}--\r\n"
     ).encode("utf-8")
 
-    resp = requests.post(
-        YOUTUBE_CAPTIONS_UPLOAD_URL,
-        params={"part": "snippet", "uploadType": "multipart"},
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": f"multipart/related; boundary={boundary}",
-        },
-        data=body,
-        timeout=60,
+    last_resp = None
+    for attempt in range(3):
+        resp = requests.post(
+            YOUTUBE_CAPTIONS_UPLOAD_URL,
+            params={"part": "snippet", "uploadType": "multipart"},
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            data=body,
+            timeout=60,
+        )
+        last_resp = resp
+        if resp.status_code in (200, 201):
+            return True, resp.json().get("id", "ok")
+        if resp.status_code in (404, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(2.0)
+            continue
+        break
+
+    logger.warning(
+        "YouTube caption upload (%s) failed (%d): %s",
+        language,
+        last_resp.status_code if last_resp is not None else 0,
+        (last_resp.text[:300] if last_resp is not None else "no response"),
     )
-    if resp.status_code in (200, 201):
-        return True, resp.json().get("id", "ok")
-    logger.warning("YouTube caption upload (%s) failed (%d): %s", language, resp.status_code, resp.text[:300])
-    return False, f"HTTP {resp.status_code}: {resp.text[:160]}"
+    return (
+        False,
+        f"HTTP {last_resp.status_code if last_resp is not None else 0}: "
+        f"{(last_resp.text[:160] if last_resp is not None else 'no response')}",
+    )
