@@ -5,14 +5,15 @@ import {
   Clock,
   Coins,
   FileVideo,
-  Link2,
+  HardDrive,
+  Info,
   Mic,
   ShieldCheck,
   Sparkles,
   UploadCloud,
 } from "lucide-react";
 import {
-  createYoutubeJob,
+  createGoogleDriveJob,
   estimateProcessingCost,
   uploadSermonVideo,
 } from "@/lib/api";
@@ -35,9 +36,9 @@ export function UploadEstimator({
   const { idToken, profile, refreshAccount } = useAuth();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [sourceTab, setSourceTab] = useState<"file" | "youtube">("file");
+  const [sourceTab, setSourceTab] = useState<"file" | "drive">("file");
   const [file, setFile] = useState<File | null>(null);
-  const [youtubeUrl, setYoutubeUrl] = useState("");
+  const [driveUrl, setDriveUrl] = useState("");
   const [title, setTitle] = useState("");
   const [durationSec, setDurationSec] = useState<number>(0);
   const [estimate, setEstimate] = useState<CostEstimate | null>(null);
@@ -126,13 +127,21 @@ export function UploadEstimator({
         await refreshAccount();
         onJobCreated(res.job);
       } else {
-        if (!youtubeUrl.trim()) {
-          setError("Please paste a YouTube sermon URL.");
+        const trimmed = driveUrl.trim();
+        if (!trimmed) {
+          setError("Please paste a Google Drive video share link.");
           setSubmitting(false);
           return;
         }
-        const res = await createYoutubeJob(idToken, {
-          youtubeUrl: youtubeUrl.trim(),
+        if (/youtube\.com|youtu\.be/i.test(trimmed)) {
+          setError(
+            "YouTube links cannot be imported directly under YouTube policy. Download your own video from YouTube Studio (Content → ⋮ → Download) and use Upload Video File, or paste a Google Drive link."
+          );
+          setSubmitting(false);
+          return;
+        }
+        const res = await createGoogleDriveJob(idToken, {
+          driveUrl: trimmed,
           title: title.trim() || undefined,
           processingMode: mode,
           enableDubbing,
@@ -173,7 +182,10 @@ export function UploadEstimator({
         <div className="inline-flex rounded-xl border border-white/10 bg-obsidian-950 p-1">
           <button
             type="button"
-            onClick={() => setSourceTab("file")}
+            onClick={() => {
+              setSourceTab("file");
+              setError("");
+            }}
             className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition ${
               sourceTab === "file"
                 ? "bg-gold-500 text-obsidian-950"
@@ -181,19 +193,22 @@ export function UploadEstimator({
             }`}
           >
             <UploadCloud className="h-4 w-4" />
-            <span>Upload Video File</span>
+            <span>{t("upload_tab_file")}</span>
           </button>
           <button
             type="button"
-            onClick={() => setSourceTab("youtube")}
+            onClick={() => {
+              setSourceTab("drive");
+              setError("");
+            }}
             className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition ${
-              sourceTab === "youtube"
+              sourceTab === "drive"
                 ? "bg-gold-500 text-obsidian-950"
                 : "text-slate-300 hover:text-white"
             }`}
           >
-            <Link2 className="h-4 w-4" />
-            <span>YouTube Link</span>
+            <HardDrive className="h-4 w-4" />
+            <span>{t("upload_tab_drive")}</span>
           </button>
         </div>
 
@@ -203,61 +218,71 @@ export function UploadEstimator({
         </div>
       </div>
 
-      {/* Dropzone or YouTube input */}
+      {/* Dropzone or Google Drive input */}
       {sourceTab === "file" ? (
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragActive(false);
-            const dropped = e.dataTransfer.files?.[0];
-            if (dropped) handleFilePicked(dropped);
-          }}
-          onClick={() => fileInputRef.current?.click()}
-          className={`cursor-pointer rounded-2xl border-2 border-dashed p-8 text-center transition ${
-            dragActive
-              ? "border-gold-400 bg-gold-500/10"
-              : file
-              ? "border-emerald-400/50 bg-emerald-500/5"
-              : "border-white/15 bg-obsidian-950/60 hover:border-gold-400/50"
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".mp4,.mov,.mkv,.webm,video/*"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleFilePicked(f);
+        <div className="space-y-3">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
             }}
-          />
-          <FileVideo className="mx-auto h-10 w-10 text-gold-400" />
-          <div className="mt-3 text-base font-bold text-white">
-            {file ? file.name : t("upload_drop")}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              const dropped = e.dataTransfer.files?.[0];
+              if (dropped) handleFilePicked(dropped);
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            className={`cursor-pointer rounded-2xl border-2 border-dashed p-8 text-center transition ${
+              dragActive
+                ? "border-gold-400 bg-gold-500/10"
+                : file
+                ? "border-emerald-400/50 bg-emerald-500/5"
+                : "border-white/15 bg-obsidian-950/60 hover:border-gold-400/50"
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".mp4,.mov,.mkv,.webm,video/*"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) handleFilePicked(f);
+              }}
+            />
+            <FileVideo className="mx-auto h-10 w-10 text-gold-400" />
+            <div className="mt-3 text-base font-bold text-white">
+              {file ? file.name : t("upload_drop")}
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              {file
+                ? `${(file.size / (1024 * 1024)).toFixed(1)} MB · ${Math.floor(durationSec / 60)}m ${Math.round(durationSec % 60)}s detected`
+                : t("upload_formats")}
+            </p>
           </div>
-          <p className="mt-1 text-xs text-slate-400">
-            {file
-              ? `${(file.size / (1024 * 1024)).toFixed(1)} MB · ${Math.floor(durationSec / 60)}m ${Math.round(durationSec % 60)}s detected`
-              : t("upload_formats")}
-          </p>
+          <div className="flex items-start gap-2 rounded-xl border border-white/10 bg-obsidian-950/50 px-3.5 py-2.5 text-xs text-slate-400">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-gold-400" />
+            <span>{t("upload_yt_studio_tip")}</span>
+          </div>
         </div>
       ) : (
-        <div>
-          <label className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-slate-300">
-            {t("upload_or_yt")}
+        <div className="space-y-2.5">
+          <label className="block text-xs font-bold uppercase tracking-wider text-slate-300">
+            {t("upload_or_drive")}
           </label>
           <input
             type="url"
-            value={youtubeUrl}
-            onChange={(e) => setYoutubeUrl(e.target.value)}
-            placeholder="https://www.youtube.com/watch?v=q_TPdr8GPms"
+            value={driveUrl}
+            onChange={(e) => setDriveUrl(e.target.value)}
+            placeholder="https://drive.google.com/file/d/1aBcDeFgHiJkLmNoPqRsTuVwXyZ/view?usp=sharing"
             className="w-full rounded-xl border border-white/15 bg-obsidian-950 px-4 py-3 text-sm text-white placeholder:text-slate-500 focus:border-gold-400 focus:outline-none"
           />
+          <div className="flex items-start gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2.5 text-xs text-slate-300">
+            <HardDrive className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+            <span>{t("upload_drive_hint")}</span>
+          </div>
         </div>
       )}
 

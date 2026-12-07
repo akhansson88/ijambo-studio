@@ -52,7 +52,7 @@ class SermonJob(BaseModel):
     uid: str
     title: str
     filename: str
-    source_type: str = "upload"  # "upload" | "youtube"
+    source_type: str = "upload"  # "upload" | "google_drive"
     source_url: Optional[str] = None
     duration_seconds: float = 0.0
     processing_mode: ProcessingMode = ProcessingMode.standard
@@ -116,8 +116,8 @@ class GenerateDubRequest(BaseModel):
     voice_name: str = "Charon"
 
 
-class YoutubeJobRequest(BaseModel):
-    youtube_url: str
+class GoogleDriveJobRequest(BaseModel):
+    drive_url: str
     title: Optional[str] = None
     processing_mode: ProcessingMode = ProcessingMode.standard
     enable_dubbing: bool = True

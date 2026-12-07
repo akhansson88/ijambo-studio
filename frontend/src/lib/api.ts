@@ -109,10 +109,10 @@ export async function uploadSermonVideo(
   );
 }
 
-export async function createYoutubeJob(
+export async function createGoogleDriveJob(
   idToken: string,
   params: {
-    youtubeUrl: string;
+    driveUrl: string;
     title?: string;
     processingMode: ProcessingMode;
     enableDubbing: boolean;
@@ -121,11 +121,11 @@ export async function createYoutubeJob(
   }
 ): Promise<{ job: SermonJob }> {
   return apiFetch(
-    "/api/jobs/youtube",
+    "/api/jobs/google-drive",
     {
       method: "POST",
       body: JSON.stringify({
-        youtube_url: params.youtubeUrl,
+        drive_url: params.driveUrl,
         title: params.title || undefined,
         processing_mode: params.processingMode,
         enable_dubbing: params.enableDubbing,

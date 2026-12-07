@@ -46,19 +46,19 @@ from .dubbing import (
 )
 from .firebase_store import get_store, is_iso_expired
 from .llm import retranslate_single_cue
-from .media import probe_media_duration
+from .media import extract_google_drive_file_id, probe_media_duration
 from .models import (
     CheckoutRequest,
     CostEstimateRequest,
     CostEstimateResponse,
     GenerateDubRequest,
+    GoogleDriveJobRequest,
     JobStage,
     ProcessingMode,
     RetranslateCueRequest,
     RetranslateCueResponse,
     SermonJob,
     UpdateCuesRequest,
-    YoutubeJobRequest,
     YouTubeUploadRequest,
 )
 from .pipeline import broker, run_sermon_pipeline_sync
@@ -240,15 +240,17 @@ async def create_upload_job(
     return {"job": job.model_dump(), "credits_remaining": balance}
 
 
-@app.post("/api/jobs/youtube")
-def create_youtube_job(
-    req: YoutubeJobRequest,
+@app.post("/api/jobs/google-drive")
+def create_google_drive_job(
+    req: GoogleDriveJobRequest,
     user: AuthenticatedUser = Depends(get_current_user),
 ):
-    if "youtube.com" not in req.youtube_url and "youtu.be" not in req.youtube_url:
+    try:
+        extract_google_drive_file_id(req.drive_url)
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Please provide a valid YouTube video URL.",
+            detail=str(exc),
         )
 
     store = get_store()
@@ -263,17 +265,17 @@ def create_youtube_job(
     job = SermonJob(
         id=job_id,
         uid=user.uid,
-        title=(req.title or "YouTube Sermon").strip(),
-        filename="youtube_sermon.mp4",
-        source_type="youtube",
-        source_url=req.youtube_url.strip(),
+        title=(req.title or "Google Drive Sermon").strip(),
+        filename="drive_sermon.mp4",
+        source_type="google_drive",
+        source_url=req.drive_url.strip(),
         processing_mode=req.processing_mode,
         enable_dubbing=req.enable_dubbing,
         dub_voice=req.dub_voice,
         glossary=[g.strip() for g in req.glossary if g.strip()],
         stage=JobStage.queued,
         progress=2,
-        status_message="Queued for YouTube import...",
+        status_message="Queued for Google Drive import...",
     )
     store.save_job(job)
     executor.submit(

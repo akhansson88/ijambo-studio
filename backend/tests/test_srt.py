@@ -231,3 +231,85 @@ def test_24h_expiry_helpers():
     assert is_iso_expired(future_iso) is False
     assert is_iso_expired(past_iso) is True
     assert is_iso_expired(None) is False
+
+
+def test_google_drive_url_parsing_and_youtube_rejection():
+    from app.media import (
+        _filename_from_content_disposition,
+        _parse_drive_confirm_form,
+        extract_google_drive_file_id,
+    )
+
+    assert (
+        extract_google_drive_file_id(
+            "https://drive.google.com/file/d/1aBcDeFgHiJkLmNoPqRsTuVwXyZ123/view?usp=sharing"
+        )
+        == "1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+    )
+    assert (
+        extract_google_drive_file_id(
+            "https://drive.google.com/file/u/0/d/1aBcDeFgHiJkLmNoPqRsTuVwXyZ123/edit"
+        )
+        == "1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+    )
+    assert (
+        extract_google_drive_file_id(
+            "https://drive.google.com/open?id=1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+        )
+        == "1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+    )
+    assert (
+        extract_google_drive_file_id(
+            "https://drive.usercontent.google.com/download?id=1aBcDeFgHiJkLmNoPqRsTuVwXyZ123&export=download"
+        )
+        == "1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+    )
+
+    # YouTube links must be rejected to keep YouTube policy compliance
+    with pytest.raises(ValueError, match="YouTube policy"):
+        extract_google_drive_file_id("https://www.youtube.com/watch?v=MvybEzw2if0")
+    with pytest.raises(ValueError, match="YouTube policy"):
+        extract_google_drive_file_id("https://youtu.be/MvybEzw2if0")
+
+    # Folder links must be rejected with a clear message
+    with pytest.raises(ValueError, match="folder"):
+        extract_google_drive_file_id(
+            "https://drive.google.com/drive/folders/1aBcDeFgHiJkLmNoPqRsTuVwXyZ123"
+        )
+
+    # Content-Disposition filename parsing
+    assert (
+        _filename_from_content_disposition(
+            'attachment; filename="Sunday_Sermon.mp4"; filename*=UTF-8\'\'Sunday%20Sermon.mp4'
+        )
+        == "Sunday Sermon.mp4"
+    )
+    assert (
+        _filename_from_content_disposition('attachment; filename="clip.mov"')
+        == "clip.mov"
+    )
+
+    # Large-file virus-scan confirmation form parsing
+    sample_html = (
+        '<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
+        '<input type="hidden" name="id" value="1aBcDeFgHiJkLmNoPqRsTuVwXyZ123">'
+        '<input type="hidden" name="export" value="download">'
+        '<input type="hidden" name="confirm" value="t">'
+        '<input type="hidden" name="uuid" value="abc-123-def">'
+        "</form>"
+    )
+    parsed = _parse_drive_confirm_form(sample_html)
+    assert parsed is not None
+    action, params = parsed
+    assert action == "https://drive.usercontent.google.com/download"
+    assert params["uuid"] == "abc-123-def"
+    assert params["confirm"] == "t"
+
+
+def test_youtube_download_endpoint_removed_and_google_drive_registered():
+    from app.main import app
+
+    paths = {route.path for route in app.routes}
+    assert "/api/jobs/youtube" not in paths
+    assert "/api/jobs/google-drive" in paths
+    assert "/api/jobs/{job_id}/upload-youtube" in paths

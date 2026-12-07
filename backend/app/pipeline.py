@@ -14,7 +14,7 @@ from .dubbing import generate_synced_dub_track, should_dub_cue
 from .firebase_store import get_store, utc_plus_hours_iso
 from .llm import recover_uncovered_speech_cues, run_two_pass_cleanup_and_translation
 from .media import (
-    download_youtube_video,
+    download_google_drive_video,
     extract_mono_speech_audio,
     probe_media_duration,
 )
@@ -95,7 +95,7 @@ def run_sermon_pipeline_sync(
 ) -> SermonJob:
     """
     Full synchronous processing pipeline executed in a background worker thread:
-    1. Download (if YouTube) or inspect uploaded video -> verify credit charge.
+    1. Download (if Google Drive) or inspect uploaded video -> verify credit charge.
     2. Audio Prep: FFmpeg 16kHz Mono (-ac 1) + Music-Robust Conditioning + Silero VAD.
     3. Upload mono audio to GCS -> Google Cloud Speech-to-Text V2 BatchRecognize
        (multi-language rw-RW filter) -> mandatory auto-delete of staging GCS object.
@@ -114,30 +114,31 @@ def run_sermon_pipeline_sync(
 
     try:
         video_path = local_video_path
-        if job.source_type == "youtube" and not video_path:
+        if job.source_type == "google_drive" and not video_path:
             _update_job_progress(
                 job,
                 JobStage.audio_prep,
                 6,
-                "Downloading video from YouTube for processing...",
+                "Importing video from Google Drive...",
             )
-            video_path, yt_title = download_youtube_video(
+            video_path, drive_title = download_google_drive_video(
                 job.source_url or "",
                 work_dir,
+                max_bytes=get_settings().max_upload_mb * 1024 * 1024,
                 clip_start=clip_start,
                 clip_end=clip_end,
             )
-            if not job.title or job.title == "YouTube Sermon":
-                job.title = yt_title
+            if not job.title or job.title == "Google Drive Sermon":
+                job.title = drive_title
                 safe_stem = "".join(
-                    c if c.isalnum() or c in ("-", "_") else "_" for c in yt_title[:60]
+                    c if c.isalnum() or c in ("-", "_") else "_" for c in drive_title[:60]
                 ).strip("_") or "sermon"
                 job.filename = f"{safe_stem}.mp4"
 
         if not video_path or not os.path.exists(video_path):
             raise RuntimeError("Video file is missing for processing.")
 
-        # Measure duration and charge credits if not yet charged (e.g. YouTube jobs)
+        # Measure duration and charge credits if not yet charged (e.g. Google Drive imports)
         duration = probe_media_duration(video_path)
         job.duration_seconds = round(duration, 2)
         if charged_credits <= 0:

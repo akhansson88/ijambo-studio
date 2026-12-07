@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
+import re
 import subprocess
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
+import requests
 
 from .config import get_settings
 
@@ -59,80 +63,284 @@ def probe_media_duration(media_path: str) -> float:
     return dur
 
 
-def download_youtube_video(
-    youtube_url: str,
+GOOGLE_DRIVE_ALLOWED_HOSTS = {
+    "drive.google.com",
+    "drive.usercontent.google.com",
+    "docs.google.com",
+}
+GOOGLE_DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,120}$")
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+
+
+def extract_google_drive_file_id(drive_url: str) -> str:
+    """
+    Parse a Google Drive file share/download URL and return its file ID.
+    Raises ValueError with a user-friendly message if the URL is invalid or unsupported.
+    """
+    raw = (drive_url or "").strip()
+    if not raw:
+        raise ValueError("Please paste a Google Drive video share link.")
+
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+
+    if "youtube.com" in host or "youtu.be" in host:
+        raise ValueError(
+            "YouTube links cannot be downloaded directly under YouTube policy. "
+            "Export your own video from YouTube Studio (Content → ⋮ → Download) and upload the MP4, "
+            "or paste a Google Drive share link instead."
+        )
+
+    if host not in GOOGLE_DRIVE_ALLOWED_HOSTS:
+        raise ValueError(
+            "Please paste a valid Google Drive file link (for example, "
+            "https://drive.google.com/file/d/.../view?usp=sharing)."
+        )
+
+    path = parsed.path or ""
+    if "/folders/" in path:
+        raise ValueError(
+            "That looks like a Google Drive folder link. Please share and paste a link to a single video file."
+        )
+
+    # Match /file/d/<id> or /file/u/0/d/<id>
+    m = re.search(r"/d/([A-Za-z0-9_-]{10,120})(?:/|$)", path)
+    if m:
+        return m.group(1)
+
+    # Match ?id=<id> (open, uc, usercontent download)
+    qs = parse_qs(parsed.query)
+    for cand in qs.get("id", []):
+        cand = cand.strip()
+        if GOOGLE_DRIVE_FILE_ID_RE.match(cand):
+            return cand
+
+    raise ValueError(
+        "Could not find a Google Drive file ID in that link. "
+        "In Google Drive, right-click the video → Share → Copy link."
+    )
+
+
+def _filename_from_content_disposition(header_val: str) -> Optional[str]:
+    if not header_val:
+        return None
+    # RFC 5987 filename*=UTF-8''...
+    m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)", header_val)
+    if m_star:
+        name = unquote(m_star.group(1).strip().strip('"'))
+        if name:
+            return os.path.basename(name)
+    m = re.search(r'filename\s*=\s*"([^"]+)"', header_val)
+    if m:
+        return os.path.basename(m.group(1).strip())
+    m_plain = re.search(r"filename\s*=\s*([^;\r\n]+)", header_val)
+    if m_plain:
+        return os.path.basename(m_plain.group(1).strip().strip('"'))
+    return None
+
+
+def _parse_drive_confirm_form(html_text: str) -> Optional[Tuple[str, Dict[str, str]]]:
+    """
+    Parse Google Drive's large-file virus-scan confirmation HTML form, if present.
+    Returns (action_url, query_params) or None.
+    """
+    form_match = re.search(
+        r'<form[^>]+id=["\']download-form["\'][^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>',
+        html_text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not form_match:
+        form_match = re.search(
+            r'<form[^>]+action=["\'](https://drive\.usercontent\.google\.com/download[^"\']*)["\'][^>]*>(.*?)</form>',
+            html_text,
+            re.IGNORECASE | re.DOTALL,
+        )
+    if not form_match:
+        return None
+
+    action_url = html.unescape(form_match.group(1))
+    form_body = form_match.group(2)
+    params: Dict[str, str] = {}
+    for inp in re.finditer(r"<input\b[^>]*>", form_body, re.IGNORECASE):
+        tag = inp.group(0)
+        name_m = re.search(r'name=["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        val_m = re.search(r'value=["\']([^"\']*)["\']', tag, re.IGNORECASE)
+        if name_m:
+            params[html.unescape(name_m.group(1))] = (
+                html.unescape(val_m.group(1)) if val_m else ""
+            )
+    if not params:
+        return None
+    return action_url, params
+
+
+def download_google_drive_video(
+    drive_url: str,
     out_dir: str,
+    max_bytes: Optional[int] = None,
     clip_start: Optional[float] = None,
     clip_end: Optional[float] = None,
 ) -> Tuple[str, str]:
     """
-    Download a YouTube video (max 480p mp4 for fast processing and playback)
+    Download a shared video file from Google Drive ("Anyone with the link")
     and optionally trim to [clip_start, clip_end].
     Returns (video_path, video_title).
     """
+    file_id = extract_google_drive_file_id(drive_url)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
+    limit_bytes = max_bytes or (get_settings().max_upload_mb * 1024 * 1024)
 
-    # Try multiple YouTube player client strategies (Cloud Run IPs often succeed on android_vr/tv_embedded
-    # even when web client asks for bot verification).
-    strategies = [
-        ["--extractor-args", "youtube:player_client=android_vr"],
-        ["--extractor-args", "youtube:player_client=tv_embedded"],
-        ["--js-runtimes", "node", "--remote-components", "ejs:github"],
-        ["--extractor-args", "youtube:player_client=ios"],
-    ]
+    session = requests.Session()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
 
-    title = "Sermon Video"
-    chosen_args: List[str] = strategies[0]
-    last_err = ""
-    for extra in strategies:
-        meta_cmd = ["yt-dlp", *extra, "--dump-json", "--no-download", youtube_url]
-        meta_proc = subprocess.run(meta_cmd, capture_output=True, text=True)
-        if meta_proc.returncode == 0 and meta_proc.stdout.strip():
-            try:
-                meta = json.loads(meta_proc.stdout.splitlines()[0])
-                title = meta.get("title") or title
-                chosen_args = extra
-                break
-            except Exception:
-                pass
-        last_err = (meta_proc.stderr or meta_proc.stdout or "").strip()[-300:]
-        logger.warning("yt-dlp probe failed with %s: %s", extra, last_err)
+    primary_url = "https://drive.usercontent.google.com/download"
+    resp = session.get(
+        primary_url,
+        params={"id": file_id, "export": "download", "confirm": "t"},
+        headers=headers,
+        stream=True,
+        allow_redirects=True,
+        timeout=(20, 120),
+    )
 
-    raw_path = os.path.join(out_dir, "youtube_source.mp4")
-    dl_ok = False
-    for extra in [chosen_args] + [s for s in strategies if s != chosen_args]:
-        if os.path.exists(raw_path):
-            try:
-                os.remove(raw_path)
-            except OSError:
-                pass
-        dl_cmd = [
-            "yt-dlp",
-            *extra,
-            "-f",
-            "134+140/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            raw_path,
-            youtube_url,
-        ]
-        dl_proc = subprocess.run(dl_cmd, capture_output=True, text=True)
-        if dl_proc.returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 10_000:
-            dl_ok = True
-            break
-        last_err = (dl_proc.stderr or dl_proc.stdout or "").strip()[-300:]
-        logger.warning("yt-dlp download failed with %s: %s", extra, last_err)
+    try:
+        if resp.status_code == 404:
+            raise RuntimeError(
+                "Google Drive file not found. Check that the link is complete and the file has not been deleted."
+            )
+        if resp.status_code in (401, 403):
+            raise RuntimeError(
+                "This Google Drive file is not publicly accessible. "
+                "In Google Drive, open Share → General access → Anyone with the link (Viewer), then try again."
+            )
 
-    if not dl_ok:
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        final_host = (urlparse(resp.url).hostname or "").lower()
+
+        # Handle HTML responses (either large-file virus-scan confirmation form or private/error page)
+        if "text/html" in content_type or final_host == "accounts.google.com":
+            body_text = resp.text[:250_000]
+            resp.close()
+
+            if final_host == "accounts.google.com" or any(
+                marker in body_text.lower()
+                for marker in (
+                    "you need access",
+                    "request access",
+                    "serviceLogin".lower(),
+                    "sign in to continue",
+                )
+            ):
+                raise RuntimeError(
+                    "This Google Drive file is private. In Google Drive, click Share → General access → "
+                    "Anyone with the link (Viewer), then try again."
+                )
+
+            if "too many users have viewed or downloaded" in body_text.lower() or "download quota" in body_text.lower():
+                raise RuntimeError(
+                    "Google Drive temporarily rate-limited downloads for this file. "
+                    "Please download the MP4 to your device and use 'Upload Video File' instead."
+                )
+
+            confirm_form = _parse_drive_confirm_form(body_text)
+            if not confirm_form:
+                raise RuntimeError(
+                    "Google Drive did not return a downloadable video file. "
+                    "Make sure the file is shared as 'Anyone with the link (Viewer)' and points to a video file."
+                )
+
+            action_url, form_params = confirm_form
+            resp = session.get(
+                action_url,
+                params=form_params,
+                headers=headers,
+                stream=True,
+                allow_redirects=True,
+                timeout=(20, 120),
+            )
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if resp.status_code != 200 or "text/html" in content_type:
+                raise RuntimeError(
+                    "Google Drive blocked or declined the file download after confirmation. "
+                    "Make sure sharing is set to 'Anyone with the link (Viewer)', or upload the file directly."
+                )
+
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Google Drive returned HTTP {resp.status_code}. Check that the file is shared publicly."
+            )
+
+        content_len_hdr = resp.headers.get("Content-Length")
+        if content_len_hdr and content_len_hdr.isdigit() and int(content_len_hdr) > limit_bytes:
+            raise RuntimeError(
+                f"Google Drive file exceeds the {limit_bytes // (1024 * 1024)} MB limit."
+            )
+
+        orig_filename = _filename_from_content_disposition(
+            resp.headers.get("Content-Disposition") or ""
+        )
+        ext = Path(orig_filename or "drive_sermon.mp4").suffix.lower()
+        if ext not in ALLOWED_VIDEO_EXTENSIONS:
+            if "quicktime" in content_type:
+                ext = ".mov"
+            elif "webm" in content_type:
+                ext = ".webm"
+            elif "matroska" in content_type:
+                ext = ".mkv"
+            else:
+                ext = ".mp4"
+
+        title = (
+            Path(orig_filename).stem.strip()
+            if orig_filename and Path(orig_filename).stem.strip()
+            else "Google Drive Sermon"
+        )
+
+        raw_path = os.path.join(out_dir, f"drive_source{ext}")
+        total_written = 0
+        with open(raw_path, "wb") as out_f:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                total_written += len(chunk)
+                if total_written > limit_bytes:
+                    out_f.close()
+                    try:
+                        os.remove(raw_path)
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"Google Drive file exceeds the {limit_bytes // (1024 * 1024)} MB limit."
+                    )
+                out_f.write(chunk)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    if total_written < 10_000:
         raise RuntimeError(
-            "YouTube blocked automated server download for this link. "
-            "Please download the MP4 to your device and use 'Upload Video File' instead. "
-            f"(Details: {last_err[:180]})"
+            "The downloaded Google Drive file is too small to be a valid video. "
+            "Check that the link points to a video file shared as 'Anyone with the link'."
+        )
+
+    # Validate media integrity with ffprobe before entering the rest of the pipeline
+    try:
+        probe_media_duration(raw_path)
+    except Exception as exc:
+        raise RuntimeError(
+            "The Google Drive file could not be read as a valid video (.mp4, .mov, .mkv, or .webm). "
+            f"(Details: {str(exc)[:140]})"
         )
 
     if clip_start is not None or clip_end is not None:
-        clipped_path = os.path.join(out_dir, "youtube_clipped.mp4")
+        clipped_path = os.path.join(out_dir, "drive_clipped.mp4")
         ff_cmd = ["ffmpeg", "-y"]
         if clip_start is not None and clip_start > 0:
             ff_cmd.extend(["-ss", f"{clip_start:.3f}"])

@@ -22,7 +22,7 @@ export default function PrivacyPolicyPage() {
       <section className="space-y-3 text-sm leading-relaxed text-slate-300">
         <h2 className="text-lg font-bold text-white">1. Information We Collect</h2>
         <p>
-          Ijambo Studio collects the email address and basic profile information you provide when creating an account, along with the sermon videos, audio, and subtitle edits you upload for transcription, translation, and Ijambo Auto-Dub processing.
+          Ijambo Studio collects the email address and basic profile information you provide when creating an account, along with the sermon videos, audio, and subtitle edits you upload or import from Google Drive for transcription, translation, and Ijambo Auto-Dub processing.
         </p>
 
         <h2 className="text-lg font-bold text-white">2. Temporary 24-Hour Video Storage</h2>
