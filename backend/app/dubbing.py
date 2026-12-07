@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import time
+import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from google import genai
+from google.genai import types
+
+from .config import get_settings
+from .media import probe_media_duration
+from .models import SubtitleCue
+
+logger = logging.getLogger(__name__)
+
+AVAILABLE_GEMINI_VOICES = [
+    {"id": "Charon", "label": "Charon (Warm Pastoral Male)", "gender": "male"},
+    {"id": "Fenrir", "label": "Fenrir (Authoritative Preacher Male)", "gender": "male"},
+    {"id": "Kore", "label": "Kore (Clear Warm Female)", "gender": "female"},
+    {"id": "Aoede", "label": "Aoede (Expressive Narrator Female)", "gender": "female"},
+    {"id": "Puck", "label": "Puck (Dynamic Youthful Male)", "gender": "male"},
+]
+
+
+def _save_pcm_wav(wav_path: str, pcm_bytes: bytes, sample_rate: int = 24000) -> None:
+    with wave.open(wav_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+
+
+def _synthesize_utterance_gemini(
+    text: str,
+    voice_name: str,
+    out_wav_path: str,
+    retries: int = 3,
+) -> bool:
+    """Generate 24kHz mono PCM speech audio via Gemini TTS (gemini-2.5-flash-preview-tts)."""
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured for Gemini auto-dubbing.")
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    prompt = (
+        "Read the following English sermon translation clearly, warmly, and naturally "
+        "like a live church interpreter, with no preamble or commentary:\n"
+        f"{text}"
+    )
+
+    for attempt in range(1, retries + 1):
+        try:
+            response = client.models.generate_content(
+                model=settings.gemini_tts_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name=voice_name
+                            )
+                        )
+                    ),
+                ),
+            )
+            for cand in response.candidates or []:
+                for part in (cand.content.parts if cand.content else []) or []:
+                    if (
+                        part.inline_data
+                        and part.inline_data.data
+                        and (part.inline_data.mime_type or "").startswith("audio/")
+                    ):
+                        _save_pcm_wav(out_wav_path, part.inline_data.data, sample_rate=24000)
+                        return True
+            raise RuntimeError("Gemini TTS returned no audio payload.")
+        except Exception as err:
+            logger.warning(
+                "Gemini TTS attempt %d/%d failed for '%s...': %s",
+                attempt,
+                retries,
+                text[:40],
+                err,
+            )
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    return False
+
+
+def _group_cues_for_natural_dubbing(
+    cues: List[SubtitleCue], max_gap_sec: float = 0.65, max_group_sec: float = 10.5
+) -> List[Tuple[float, float, str]]:
+    """
+    Merge closely consecutive English cues into natural spoken phrases (<= ~10.5s)
+    so Gemini TTS sounds like a fluid human interpreter rather than choppy 2-second clips,
+    while keeping tight timestamp synchronization with the video.
+    """
+    groups: List[Tuple[float, float, str]] = []
+    buf_start: Optional[float] = None
+    buf_end: float = 0.0
+    buf_texts: List[str] = []
+
+    for cue in cues:
+        text = " ".join((cue.en or "").replace("\n", " ").split()).strip()
+        if not text:
+            continue
+        if buf_start is None:
+            buf_start = cue.start
+            buf_end = cue.end
+            buf_texts = [text]
+            continue
+
+        gap = cue.start - buf_end
+        projected_dur = cue.end - buf_start
+        prev_ends_sentence = buf_texts[-1].endswith((".", "!", "?"))
+
+        if (
+            gap <= max_gap_sec
+            and projected_dur <= max_group_sec
+            and not (prev_ends_sentence and (buf_end - buf_start) >= 4.0)
+        ):
+            buf_end = cue.end
+            buf_texts.append(text)
+        else:
+            groups.append((buf_start, buf_end, " ".join(buf_texts)))
+            buf_start = cue.start
+            buf_end = cue.end
+            buf_texts = [text]
+
+    if buf_start is not None and buf_texts:
+        groups.append((buf_start, buf_end, " ".join(buf_texts)))
+
+    return groups
+
+
+def _fit_clip_to_window(raw_wav: str, fitted_wav: str, max_duration: float) -> float:
+    """
+    Trim silence from Gemini TTS output and gently speed up (up to 1.32x) if needed
+    so dubbed speech never collides with the next spoken phrase.
+    """
+    trimmed_wav = raw_wav.replace(".wav", "_trim.wav")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            raw_wav,
+            "-af",
+            "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            trimmed_wav,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    src = trimmed_wav if os.path.exists(trimmed_wav) and os.path.getsize(trimmed_wav) > 1024 else raw_wav
+    dur = probe_media_duration(src)
+    tempo = 1.0
+    if max_duration > 0.4 and dur > max_duration:
+        tempo = min(1.32, max(1.0, dur / max_duration))
+
+    if tempo > 1.02:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                src,
+                "-af",
+                f"atempo={tempo:.3f}",
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                fitted_wav,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    else:
+        os.replace(src, fitted_wav)
+
+    for p in (trimmed_wav,):
+        if os.path.exists(p) and p != fitted_wav:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    return probe_media_duration(fitted_wav)
+
+
+def generate_synced_dub_track(
+    cues: List[SubtitleCue],
+    total_video_duration: float,
+    work_dir: str,
+    voice_name: str = "Charon",
+    on_status: Optional[Callable[[str, int], None]] = None,
+) -> Optional[str]:
+    """
+    Generate a full-length synchronized English auto-dubbing MP3 track using Gemini TTS.
+    Every English cue group is placed at its exact original video millisecond offset so
+    the web player can toggle Gemini Auto-Dubbing ON/OFF in real time with zero drift.
+    """
+    en_cues = [c for c in cues if (c.en or "").strip()]
+    if not en_cues:
+        return None
+
+    dub_dir = os.path.join(work_dir, "dub_segments")
+    Path(dub_dir).mkdir(parents=True, exist_ok=True)
+
+    groups = _group_cues_for_natural_dubbing(en_cues)
+    if not groups:
+        return None
+
+    if on_status:
+        on_status(
+            f"Generating Gemini AI voiceover ({voice_name}) for {len(groups)} spoken segments...",
+            82,
+        )
+
+    # Synthesize with bounded concurrency (respecting Gemini TTS rate limits cleanly)
+    synthesized: List[Tuple[int, float, float, str]] = []
+    max_workers = 3
+
+    def _task(idx: int, start_s: float, end_s: float, text: str) -> Optional[Tuple[int, float, float, str]]:
+        raw_wav = os.path.join(dub_dir, f"seg_{idx:04d}_raw.wav")
+        fitted_wav = os.path.join(dub_dir, f"seg_{idx:04d}.wav")
+        ok = _synthesize_utterance_gemini(text, voice_name=voice_name, out_wav_path=raw_wav)
+        if not ok or not os.path.exists(raw_wav):
+            return None
+        # Allow segment to extend slightly into following silence if available
+        next_start = groups[idx + 1][0] if idx + 1 < len(groups) else total_video_duration
+        available_window = max(end_s - start_s, (next_start - start_s) - 0.12)
+        _fit_clip_to_window(raw_wav, fitted_wav, max_duration=available_window)
+        try:
+            os.remove(raw_wav)
+        except OSError:
+            pass
+        return (idx, start_s, end_s, fitted_wav)
+
+    completed = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(_task, i, s, e, txt)
+            for i, (s, e, txt) in enumerate(groups)
+        ]
+        for fut in as_completed(futures):
+            completed += 1
+            res = fut.result()
+            if res is not None:
+                synthesized.append(res)
+            if on_status and completed % max(1, len(groups) // 5) == 0:
+                pct = min(92, 82 + int((completed / len(groups)) * 10))
+                on_status(
+                    f"Generating Gemini AI voiceover ({completed}/{len(groups)} segments)...",
+                    pct,
+                )
+
+    if not synthesized:
+        logger.warning("No Gemini TTS segments were synthesized; skipping dub track.")
+        return None
+
+    synthesized.sort(key=lambda item: item[0])
+
+    # Assemble into one full-duration MP3 using pure numpy PCM placement (O(N), zero FFmpeg filter_complex input limit!)
+    import numpy as np
+
+    sample_rate = 24000
+    total_samples = max(1, int(round((total_video_duration + 0.5) * sample_rate)))
+    timeline = np.zeros(total_samples, dtype=np.float32)
+
+    for _, start_s, _, wav_path in synthesized:
+        with wave.open(wav_path, "rb") as wf:
+            frames = wf.readframes(wf.getnframes())
+            clip = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        pos = int(round(start_s * sample_rate))
+        if pos >= total_samples:
+            continue
+        end_pos = min(total_samples, pos + len(clip))
+        seg_len = end_pos - pos
+        timeline[pos:end_pos] += clip[:seg_len]
+
+    # Soft peak normalize so speech is rich, broadcast-ready, and never clips
+    peak = float(np.max(np.abs(timeline)))
+    if peak > 0.95:
+        timeline = timeline * (0.92 / peak)
+
+    stitched_wav = os.path.join(work_dir, "dub_en_full.wav")
+    pcm_i16 = np.clip(timeline * 32767.0, -32768, 32767).astype(np.int16)
+    _save_pcm_wav(stitched_wav, pcm_i16.tobytes(), sample_rate=sample_rate)
+
+    out_mp3 = os.path.join(work_dir, "dub_en.mp3")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            stitched_wav,
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            out_mp3,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    try:
+        os.remove(stitched_wav)
+    except OSError:
+        pass
+
+    return out_mp3

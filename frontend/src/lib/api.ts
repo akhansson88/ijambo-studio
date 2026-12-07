@@ -1,0 +1,251 @@
+import type {
+  CostEstimate,
+  GeminiVoice,
+  PlanTier,
+  ProcessingMode,
+  SermonJob,
+  SubtitleCue,
+  UserProfile,
+} from "./types";
+
+export const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8080"
+).replace(/\/$/, "");
+
+async function apiFetch<T>(
+  path: string,
+  options: RequestInit = {},
+  idToken?: string | null
+): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (idToken) {
+    headers.set("Authorization", `Bearer ${idToken}`);
+  }
+  if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      msg = data.detail || data.message || msg;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export async function fetchPlans(): Promise<{
+  plans: PlanTier[];
+  voices: GeminiVoice[];
+  free_trial_credits: number;
+}> {
+  return apiFetch("/api/plans");
+}
+
+export async function fetchPublicDemo(): Promise<{ demo: SermonJob | null }> {
+  return apiFetch("/api/public/demo");
+}
+
+export async function fetchMe(
+  idToken: string
+): Promise<{ user: UserProfile; jobs: SermonJob[] }> {
+  return apiFetch("/api/me", {}, idToken);
+}
+
+export async function estimateProcessingCost(
+  durationSeconds: number,
+  enableDubbing: boolean
+): Promise<CostEstimate> {
+  return apiFetch("/api/estimate", {
+    method: "POST",
+    body: JSON.stringify({
+      duration_seconds: durationSeconds,
+      enable_dubbing: enableDubbing,
+    }),
+  });
+}
+
+export async function uploadSermonVideo(
+  idToken: string,
+  params: {
+    file: File;
+    title: string;
+    processingMode: ProcessingMode;
+    enableDubbing: boolean;
+    dubVoice: string;
+    glossary: string;
+  }
+): Promise<{ job: SermonJob; credits_remaining: number }> {
+  const form = new FormData();
+  form.append("file", params.file);
+  form.append("title", params.title);
+  form.append("processing_mode", params.processingMode);
+  form.append("enable_dubbing", String(params.enableDubbing));
+  form.append("dub_voice", params.dubVoice);
+  form.append("glossary", params.glossary);
+
+  return apiFetch(
+    "/api/jobs/upload",
+    {
+      method: "POST",
+      body: form,
+    },
+    idToken
+  );
+}
+
+export async function createYoutubeJob(
+  idToken: string,
+  params: {
+    youtubeUrl: string;
+    title?: string;
+    processingMode: ProcessingMode;
+    enableDubbing: boolean;
+    dubVoice: string;
+    glossary: string[];
+  }
+): Promise<{ job: SermonJob }> {
+  return apiFetch(
+    "/api/jobs/youtube",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        youtube_url: params.youtubeUrl,
+        title: params.title || undefined,
+        processing_mode: params.processingMode,
+        enable_dubbing: params.enableDubbing,
+        dub_voice: params.dubVoice,
+        glossary: params.glossary,
+      }),
+    },
+    idToken
+  );
+}
+
+export async function fetchJob(
+  idToken: string,
+  jobId: string
+): Promise<{ job: SermonJob }> {
+  return apiFetch(`/api/jobs/${jobId}`, {}, idToken);
+}
+
+export async function saveJobCues(
+  idToken: string,
+  jobId: string,
+  cues: SubtitleCue[]
+): Promise<{ job: SermonJob }> {
+  return apiFetch(
+    `/api/jobs/${jobId}/cues`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ cues }),
+    },
+    idToken
+  );
+}
+
+export async function retranslateCueApi(
+  idToken: string,
+  jobId: string,
+  cueId: string,
+  rwText: string,
+  glossary: string[],
+  contextPrev: string,
+  contextNext: string
+): Promise<{ cue_id: string; rw: string; en: string }> {
+  return apiFetch(
+    `/api/jobs/${jobId}/cues/${cueId}/retranslate`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        rw_text: rwText,
+        glossary,
+        context_prev: contextPrev,
+        context_next: contextNext,
+      }),
+    },
+    idToken
+  );
+}
+
+export async function regenerateDubApi(
+  idToken: string,
+  jobId: string,
+  voiceName: string
+): Promise<{ job: SermonJob }> {
+  return apiFetch(
+    `/api/jobs/${jobId}/dub`,
+    {
+      method: "POST",
+      body: JSON.stringify({ voice_name: voiceName }),
+    },
+    idToken
+  );
+}
+
+export async function deleteJobApi(
+  idToken: string,
+  jobId: string
+): Promise<{ deleted: boolean }> {
+  return apiFetch(`/api/jobs/${jobId}`, { method: "DELETE" }, idToken);
+}
+
+export async function createCheckoutApi(
+  idToken: string,
+  planId: string
+): Promise<{ checkout_url: string; session_id: string }> {
+  return apiFetch(
+    "/api/billing/checkout",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        plan_id: planId,
+        success_url: `${window.location.origin}/?checkout=success&plan=${planId}`,
+        cancel_url: `${window.location.origin}/?checkout=canceled`,
+      }),
+    },
+    idToken
+  );
+}
+
+export async function createBillingPortalApi(
+  idToken: string
+): Promise<{ portal_url: string }> {
+  return apiFetch("/api/billing/portal", { method: "POST" }, idToken);
+}
+
+export async function downloadSrtTrack(
+  jobId: string,
+  lang: "rw" | "en",
+  filenameStem: string,
+  idToken?: string | null,
+  isPublicDemo = false
+): Promise<void> {
+  const endpoint = isPublicDemo
+    ? `${API_BASE}/api/public/demo/export/${lang}`
+    : `${API_BASE}/api/jobs/${jobId}/export/${lang}`;
+  const headers: Record<string, string> = {};
+  if (idToken && !isPublicDemo) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  const res = await fetch(endpoint, { headers });
+  if (!res.ok) throw new Error(`Export failed (${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${filenameStem}_${lang}.srt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}

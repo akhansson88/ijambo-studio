@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/.netlify/
+.netlify-site.json
+
+# Secrets & local runtime files
+.env
+.env.local
+.env*.local
+*.json.secret
+service-account*.json
+scratch/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.flac
+*.mp3
+*.db

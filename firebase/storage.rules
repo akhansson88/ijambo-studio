@@ -1,0 +1,12 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /users/{userId}/videos/{jobId}/{allPaths=**} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if false; // Written by backend Admin SDK with download tokens
+    }
+    match /staging/{allPaths=**} {
+      allow read, write: if false; // Private temporary mono audio auto-deleted after STT
+    }
+  }
+}
