@@ -52,10 +52,21 @@ class Settings(BaseSettings):
     dynamic_stt_rate_usd_per_min: float = 0.003
     max_upload_mb: int = 1024
 
+    # YouTube Direct Upload OAuth 2.0
+    youtube_client_id: str = ""
+    youtube_client_secret: str = ""
+    youtube_redirect_uri: str = (
+        "https://ijambo-studio-api-676654825971.us-central1.run.app/api/youtube/callback"
+    )
+
+    # 24-hour user video retention (saves hosting space costs)
+    video_retention_hours: int = 24
+
     # Local dev & VAD
     local_data_dir: str = "/tmp/ijambo_studio"
     silero_onnx_path: str = "/app/models/silero_vad.onnx"
-    demo_job_id: str = "demo-chris-mugisha"
+    demo_job_id: str = "demo-nkunda-gospel"
+    public_demo_ids: str = "demo-nkunda-gospel,demo-chris-mugisha"
 
     @property
     def cors_origin_list(self) -> List[str]:

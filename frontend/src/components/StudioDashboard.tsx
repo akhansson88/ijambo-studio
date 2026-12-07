@@ -85,7 +85,7 @@ export function StudioDashboard({ plans, voices }: StudioDashboardProps) {
             {t("studio_title")} · {profile?.display_name || profile?.email}
           </h1>
           <p className="mt-0.5 text-xs text-slate-400">
-            Videos, dual .SRT tracks & Ijambo Auto-Dub audio are safely archived in your account.
+            Videos stay ready for 24 hours — download MP4 &amp; .SRT files or upload directly to YouTube before automatic cleanup.
           </p>
         </div>
 
@@ -269,6 +269,15 @@ export function StudioDashboard({ plans, voices }: StudioDashboardProps) {
                           </span>
                         )}
                         <span className="text-slate-500">
+                          {job.expires_at
+                            ? `${Math.max(
+                                0,
+                                Math.round(
+                                  (new Date(job.expires_at).getTime() - Date.now()) /
+                                    3_600_000
+                                )
+                              )}h left · `
+                            : ""}
                           {job.credits_charged} cr
                         </span>
                       </div>

@@ -121,33 +121,48 @@ def run_two_pass_cleanup_and_translation(
     glossary_terms = list(dict.fromkeys(BIBLICAL_KINYARWANDA_TERMS + (glossary or [])))
     glossary_str = ", ".join(glossary_terms)
 
-    # --- PASS 1: Kinyarwanda Proofreading + Non-Kinyarwanda Deletion ---
+    # --- PASS 1: Multilingual Speech Verification (RW / FR / EN) & Proofreading ---
     if on_status:
-        on_status("Pass 1/2: Filtering non-Kinyarwanda speech & proofreading Kinyarwanda...", 62)
+        on_status("Pass 1/2: Detecting Kinyarwanda, French & English speech and proofreading...", 62)
 
-    pass1_system = f"""You are a senior native Kinyarwanda / Kirundi / Kinyamulenge sermon editor and language verifier.
-Your job is Pass 1: proofread raw Speech-to-Text subtitle cues and STRICTLY REMOVE any cue that is NOT genuine spoken Kinyarwanda (or closely related Kirundi/Kinyamulenge).
+    pass1_system = f"""You are a senior native Kinyarwanda / Kirundi / Kinyamulenge, French, and English sermon editor and language classifier.
+Your job is Pass 1: proofread raw Speech-to-Text subtitle cues, classify the ACTUAL spoken language of each cue as "rw-RW", "fr-FR", or "en-US", and REMOVE ONLY music/singing hallucinations, gibberish, or unsupported languages.
 
 STRICT RULES:
-1. NEVER translate English, French, Swahili, Lingala, or any other language into Kinyarwanda.
-2. If a cue is spoken in English, French, Swahili, or another non-Kinyarwanda language, set "keep": false and "rw": "".
-3. If a cue is phonetic gibberish, background worship music/singing lyrics hallucinated by ASR, clapping, or meaningless filler syllables, set "keep": false and "rw": "".
-4. If a cue contains a mix where a stray foreign word or ASR artifact slipped in next to real Kinyarwanda speech, DELETE the stray foreign/gibberish artifact and keep ONLY the genuine Kinyarwanda part. If nothing genuine remains, set "keep": false.
-5. For kept Kinyarwanda cues:
-   - Restore natural punctuation, capitalization, proper Kinyarwanda word spacing and apostrophes (e.g., n'abagabo, ry'Imana, y'Imana, k'Uwiteka, mu izina rya Yesu).
-   - Use accurate biblical and church terminology: {glossary_str}.
-   - Keep text concise and faithful to what the preacher actually said (max 84 characters per cue).
+1. SUPPORTED SPOKEN LANGUAGES (keep all three!):
+   - "rw-RW": spoken Kinyarwanda, Kirundi, or Kinyamulenge.
+   - "fr-FR": spoken French (even a single French sentence or Bible verse).
+   - "en-US": spoken English (even a single English sentence or greeting).
+2. NEVER translate French or English into Kinyarwanda, and NEVER translate Kinyarwanda into French/English in Pass 1. Proofread each kept cue in the EXACT language the speaker spoke!
+3. If a cue is phonetic gibberish, background worship music/choir singing lyrics hallucinated by ASR, clapping, or an unsupported language (e.g. Swahili/Lingala), set "keep": false and "text": "".
+4. Accurate language tagging is CRITICAL because Ijambo Auto-Dub ONLY dubs "rw-RW" cues and NEVER dubs "fr-FR" or "en-US" cues!
+   - If the entire cue (or almost all of it) is spoken in French, tag "lang": "fr-FR".
+   - If the entire cue (or almost all of it) is spoken in English, tag "lang": "en-US".
+   - If the cue is spoken in Kinyarwanda/Kirundi/Kinyamulenge (even if it contains a proper name like "Nkunda Gospel" or "Refresh Europe"), tag "lang": "rw-RW".
+5. For kept cues:
+   - Restore natural punctuation, capitalization, Kinyarwanda apostrophes (n'abagabo, ry'Imana, y'Imana, k'Uwiteka, mu izina rya Yesu), French accents, and biblical terminology: {glossary_str}.
+   - Keep text concise and faithful to what the speaker said (max 84 characters per cue).
 6. Preserve every cue "id" exactly. Do not invent new cues or change cue IDs.
 
 Return JSON with this exact schema:
 {{
   "cues": [
-    {{"id": "string", "keep": true, "rw": "cleaned Kinyarwanda text"}}
+    {{"id": "string", "keep": true, "lang": "rw-RW", "text": "cleaned text in original spoken language"}}
   ]
 }}"""
 
     kept_cues: List[SubtitleCue] = []
     dropped_count = 0
+
+    def _canonical_lang(raw_lang: Optional[str], fallback: str = "rw-RW") -> str:
+        norm = (raw_lang or "").strip().lower()
+        if norm in ("fr", "fr-fr", "french"):
+            return "fr-FR"
+        if norm in ("en", "en-us", "en-gb", "english"):
+            return "en-US"
+        if norm in ("rw", "rw-rw", "kin", "rn", "rn-bi", "kinyarwanda", "kirundi"):
+            return "rw-RW"
+        return fallback
 
     for start_idx in range(0, len(cues), batch_size):
         batch = cues[start_idx : start_idx + batch_size]
@@ -158,7 +173,8 @@ Return JSON with this exact schema:
                         "id": c.id,
                         "start": c.start,
                         "end": c.end,
-                        "raw_rw": c.rw.replace("\n", " "),
+                        "hint_lang": c.detected_language,
+                        "raw_text": c.rw.replace("\n", " "),
                     }
                     for c in batch
                 ]
@@ -173,7 +189,6 @@ Return JSON with this exact schema:
         for cue in batch:
             dec = decisions.get(cue.id)
             if not dec:
-                # Conservative fallback: keep if model omitted it and text looks non-empty
                 if cue.rw.strip():
                     kept_cues.append(cue)
                 else:
@@ -181,12 +196,13 @@ Return JSON with this exact schema:
                 continue
 
             keep = bool(dec.get("keep", False))
-            cleaned = (dec.get("rw") or "").strip()
+            cleaned = (dec.get("text") or dec.get("rw") or "").strip()
             if not keep or not cleaned:
                 dropped_count += 1
                 continue
 
             updated = cue.model_copy(deep=True)
+            updated.detected_language = _canonical_lang(dec.get("lang"), cue.detected_language or "rw-RW")
             updated.rw = wrap_caption_lines(cleaned)
             kept_cues.append(updated)
 
@@ -195,17 +211,18 @@ Return JSON with this exact schema:
 
     # --- PASS 2: Natural Sermon English Translation (1:1 Alignment) ---
     if on_status:
-        on_status("Pass 2/2: Translating verified Kinyarwanda captions into English...", 74)
+        on_status("Pass 2/2: Translating Kinyarwanda & French captions into English...", 74)
 
-    pass2_system = f"""You are an expert bilingual Kinyarwanda-to-English Christian sermon translator for YouTube captions and voice dubbing.
-Translate each verified Kinyarwanda cue into clear, natural, reverent sermon English.
+    pass2_system = f"""You are an expert trilingual Kinyarwanda/French-to-English Christian sermon translator for YouTube captions and voiceover.
+Produce the clean English subtitle track ("en") for every cue with strict 1-to-1 alignment.
 
 STRICT RULES:
 1. Maintain strict 1-to-1 alignment with every cue ID and timestamp. Never merge, split, or drop cues.
-2. Respect YouTube readability: aim for at most 42 characters per line and at most 2 lines (<= 84 characters total per cue) while preserving the full spiritual meaning.
-3. Use surrounding cues in the batch for sentence flow and accurate pronouns, verb tense, and biblical phrasing.
-4. Keep names of pastors, churches, and Scripture references accurate: {glossary_str}.
-5. Output ONLY natural English (never leave untranslated Kinyarwanda unless it is a proper name).
+2. If a cue has lang "rw-RW" or "fr-FR": translate it into clear, natural, reverent sermon English.
+3. If a cue has lang "en-US": keep the speaker's English intact (only light punctuation/casing cleanup).
+4. Respect YouTube readability: aim for at most 42 characters per line and at most 2 lines (<= 84 characters total per cue) while preserving the full spiritual meaning.
+5. Use surrounding cues in the batch for sentence flow and accurate pronouns, verb tense, and biblical phrasing.
+6. Keep names of pastors, churches, and Scripture references accurate: {glossary_str}.
 
 Return JSON with this exact schema:
 {{
@@ -224,7 +241,8 @@ Return JSON with this exact schema:
                         "id": c.id,
                         "start": c.start,
                         "end": c.end,
-                        "rw": c.rw.replace("\n", " "),
+                        "lang": c.detected_language,
+                        "text": c.rw.replace("\n", " "),
                     }
                     for c in batch
                 ]
@@ -239,6 +257,8 @@ Return JSON with this exact schema:
 
         for cue in batch:
             en_text = translations.get(cue.id, "").strip()
+            if not en_text and cue.detected_language == "en-US":
+                en_text = cue.rw
             updated = cue.model_copy(deep=True)
             updated.en = wrap_caption_lines(en_text) if en_text else ""
             translated_cues.append(updated)
@@ -381,20 +401,24 @@ def recover_uncovered_speech_cues(
     glossary_terms = list(dict.fromkeys(BIBLICAL_KINYARWANDA_TERMS + (glossary or [])))
     glossary_str = ", ".join(glossary_terms)
 
-    sys_prompt = f"""You are a senior native Kinyarwanda / Kirundi / Kinyamulenge sermon transcriptionist and English translator.
-Listen carefully to the ENTIRE audio clip and transcribe ALL spoken Kinyarwanda (or closely related Kirundi/Kinyamulenge) into YouTube-compliant subtitle cues with accurate timestamps relative to the start of THIS clip (0.0 to clip_duration).
+    sys_prompt = f"""You are a senior native Kinyarwanda / Kirundi / Kinyamulenge, French, and English sermon transcriptionist and translator.
+Listen carefully to the ENTIRE audio clip and transcribe ALL spoken Kinyarwanda (or Kirundi/Kinyamulenge), French, and English into YouTube-compliant subtitle cues with accurate timestamps relative to the start of THIS clip (0.0 to clip_duration).
 
 STRICT RULES:
-1. Capture EVERY spoken Kinyarwanda sentence from start to finish — even when soft church piano/keyboard, worship pads, reverb, or congregation cheers are playing underneath.
-2. STRICTLY EXCLUDE speech spoken in English, French, Swahili, or other non-Kinyarwanda languages, and exclude pure instrumental music, applause-only stretches, or choir singing without Kinyarwanda preaching. If a short English phrase is quoted inside a Kinyarwanda sentence (like a sermon title), keep the Kinyarwanda sentence intact.
-3. Timestamps MUST match when the speaker actually starts and finishes each phrase in this clip (0.0 <= start < end <= clip_duration). Never overlap cues.
-4. Keep each cue YouTube-readable: 1.2s to 6.5s duration, concise phrasing (<= 84 characters per cue in both "rw" and "en").
-5. Restore clean Kinyarwanda spelling, apostrophes (n'abagabo, y'Imana, ry'Imana, mu izina rya Yesu), and biblical terms: {glossary_str}.
-6. Provide clear, natural, reverent Christian sermon English in "en" for every cue.
-7. If there is NO genuine spoken Kinyarwanda in this clip (only music, silence, or another language), return {{"cues": []}}.
+1. Capture EVERY spoken sentence in Kinyarwanda ("rw-RW"), French ("fr-FR"), or English ("en-US") from start to finish — even when soft church piano/keyboard, worship pads, reverb, or congregation cheers are playing underneath.
+2. STRICTLY EXCLUDE pure instrumental music, applause-only stretches, or choir singing/worship songs without spoken preaching/dialogue.
+3. Accurately tag each cue's "lang":
+   - "rw-RW" for spoken Kinyarwanda/Kirundi/Kinyamulenge
+   - "fr-FR" for spoken French (put French in "text", English translation in "en")
+   - "en-US" for spoken English (put English in both "text" and "en")
+   If a speaker switches between Kinyarwanda and French or English, split into separate cues so each cue has ONE clear "lang" tag (Ijambo Auto-Dub only dubs "rw-RW" cues and leaves "fr-FR"/"en-US" original voices untouched).
+4. Timestamps MUST match when the speaker actually starts and finishes each phrase in this clip (0.0 <= start < end <= clip_duration). Never overlap cues.
+5. Keep each cue YouTube-readable: 1.2s to 6.5s duration, concise phrasing (<= 84 characters per cue in both "text" and "en").
+6. Restore clean Kinyarwanda spelling/apostrophes (n'abagabo, y'Imana, ry'Imana), French accents, and biblical terms: {glossary_str}.
+7. If there is NO genuine spoken speech in this clip (only singing, music, or silence), return {{"cues": []}}.
 
 Return ONLY valid JSON:
-{{"cues": [{{"start": 0.5, "end": 4.2, "rw": "...", "en": "..."}}]}}"""
+{{"cues": [{{"start": 0.5, "end": 4.2, "lang": "rw-RW", "text": "...", "en": "..."}}]}}"""
 
     chunk_dir = os.path.join(work_dir, "recovery_chunks")
     Path(chunk_dir).mkdir(parents=True, exist_ok=True)
@@ -461,8 +485,17 @@ Return ONLY valid JSON:
         parsed = json.loads(raw_text)
         out: List[SubtitleCue] = []
         for item in parsed.get("cues") or []:
-            rw = (item.get("rw") or "").strip()
+            rw = (item.get("text") or item.get("rw") or "").strip()
             en = (item.get("en") or "").strip()
+            raw_lang = (item.get("lang") or "rw-RW").strip().lower()
+            if raw_lang.startswith("fr"):
+                canon_lang = "fr-FR"
+            elif raw_lang.startswith("en"):
+                canon_lang = "en-US"
+                if not en:
+                    en = rw
+            else:
+                canon_lang = "rw-RW"
             if not rw or not en:
                 continue
             rel_s = max(0.0, min(dur - 0.1, float(item.get("start", 0.0))))
@@ -479,7 +512,7 @@ Return ONLY valid JSON:
                     end=abs_e,
                     rw=wrap_caption_lines(rw),
                     en=wrap_caption_lines(en),
-                    detected_language="rw-RW",
+                    detected_language=canon_lang,
                     confidence=0.92,
                 )
             )

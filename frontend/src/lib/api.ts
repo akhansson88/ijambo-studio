@@ -6,6 +6,9 @@ import type {
   SermonJob,
   SubtitleCue,
   UserProfile,
+  YouTubeStatus,
+  YouTubeUploadPayload,
+  YouTubeUploadResult,
 } from "./types";
 
 export const API_BASE = (
@@ -51,7 +54,10 @@ export async function fetchPlans(): Promise<{
   return apiFetch("/api/plans");
 }
 
-export async function fetchPublicDemo(): Promise<{ demo: SermonJob | null }> {
+export async function fetchPublicDemo(): Promise<{
+  demo: SermonJob | null;
+  demos?: SermonJob[];
+}> {
   return apiFetch("/api/public/demo");
 }
 
@@ -231,7 +237,7 @@ export async function downloadSrtTrack(
   isPublicDemo = false
 ): Promise<void> {
   const endpoint = isPublicDemo
-    ? `${API_BASE}/api/public/demo/export/${lang}`
+    ? `${API_BASE}/api/public/demo/export/${lang}?job_id=${encodeURIComponent(jobId)}`
     : `${API_BASE}/api/jobs/${jobId}/export/${lang}`;
   const headers: Record<string, string> = {};
   if (idToken && !isPublicDemo) {
@@ -248,4 +254,75 @@ export async function downloadSrtTrack(
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+export async function downloadExportVideo(
+  jobId: string,
+  includeDub: boolean,
+  filenameStem: string,
+  idToken?: string | null,
+  isPublicDemo = false
+): Promise<void> {
+  const endpoint = isPublicDemo
+    ? `${API_BASE}/api/public/demo/export-video?job_id=${encodeURIComponent(jobId)}&include_dub=${includeDub}`
+    : `${API_BASE}/api/jobs/${jobId}/export-video?include_dub=${includeDub}`;
+  const headers: Record<string, string> = {};
+  if (idToken && !isPublicDemo) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  const res = await fetch(endpoint, { headers });
+  if (!res.ok) {
+    let msg = `Video export failed (${res.status})`;
+    try {
+      const d = await res.json();
+      msg = d.detail || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${filenameStem}_${includeDub ? "autodub" : "original"}.mp4`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function fetchYouTubeStatus(
+  idToken: string
+): Promise<YouTubeStatus> {
+  return apiFetch("/api/youtube/status", {}, idToken);
+}
+
+export async function fetchYouTubeAuthUrl(
+  idToken: string,
+  returnUrl?: string
+): Promise<{ auth_url: string }> {
+  const qs = returnUrl ? `?return_url=${encodeURIComponent(returnUrl)}` : "";
+  return apiFetch(`/api/youtube/auth-url${qs}`, {}, idToken);
+}
+
+export async function disconnectYouTubeApi(
+  idToken: string
+): Promise<{ disconnected: boolean }> {
+  return apiFetch("/api/youtube/disconnect", { method: "POST" }, idToken);
+}
+
+export async function uploadJobToYouTubeApi(
+  idToken: string,
+  jobId: string,
+  payload: YouTubeUploadPayload
+): Promise<YouTubeUploadResult> {
+  return apiFetch(
+    `/api/jobs/${jobId}/upload-youtube`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    idToken
+  );
 }

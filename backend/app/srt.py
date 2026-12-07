@@ -172,8 +172,10 @@ def segment_words_to_cues(
         ends_clause = bool(re.search(r"[,;:]$", prev.word.strip()))
         current_dur = max(prev.end, prev.start + 0.05) - buf[0].start
 
+        lang_changed = (prev.language_code or "rw-RW").lower() != (w.language_code or "rw-RW").lower()
         should_split = (
-            len(prospective_text) > max_chars
+            lang_changed
+            or len(prospective_text) > max_chars
             or prospective_dur > max_duration
             or gap >= pause_split_threshold
             or (ends_sentence and current_dur >= min_duration)

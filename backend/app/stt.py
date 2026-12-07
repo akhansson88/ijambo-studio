@@ -41,6 +41,26 @@ def is_kinyarwanda_code(code: Optional[str]) -> bool:
     return normalized in ("rw", "rw-rw", "kin", "rn", "rn-bi")
 
 
+def normalize_supported_language(code: Optional[str]) -> Optional[str]:
+    """
+    Normalize detected STT language codes for our 3 supported church subtitle languages:
+    - Kinyarwanda / Kirundi -> "rw-RW" (subtitled + translated + eligible for Ijambo Auto-Dub)
+    - French -> "fr-FR" (subtitled + translated to EN, NEVER auto-dubbed)
+    - English -> "en-US" (subtitled cleanly, NEVER auto-dubbed)
+    Returns None for unsupported languages (dropped).
+    """
+    if not code:
+        return "rw-RW"
+    norm = code.strip().lower()
+    if norm in ("rw", "rw-rw", "kin", "rn", "rn-bi"):
+        return "rw-RW"
+    if norm == "fr" or norm.startswith("fr-"):
+        return "fr-FR"
+    if norm == "en" or norm.startswith("en-"):
+        return "en-US"
+    return None
+
+
 def transcribe_kinyarwanda_gcs(
     prepared: PreparedAudio,
     job_id: str,
@@ -268,9 +288,10 @@ def _extract_rw_words(
         total_segments += 1
 
         detected_lang = getattr(res, "language_code", "") or ""
-        if not is_kinyarwanda_code(detected_lang):
+        canonical_lang = normalize_supported_language(detected_lang)
+        if not canonical_lang:
             dropped_segments += 1
-            logger.debug("Dropped non-Kinyarwanda segment (lang=%s)", detected_lang)
+            logger.debug("Dropped unsupported language segment (lang=%s)", detected_lang)
             continue
 
         alt = res.alternatives[0]
@@ -294,7 +315,7 @@ def _extract_rw_words(
                         word=w_text,
                         start=orig_start,
                         end=orig_end,
-                        language_code=detected_lang or KINYARWANDA_CODE,
+                        language_code=canonical_lang,
                         confidence=float(getattr(w, "confidence", 0.0) or alt.confidence or 0.9),
                     )
                 )
@@ -319,7 +340,7 @@ def _extract_rw_words(
                             word=tok,
                             start=orig_s,
                             end=orig_e,
-                            language_code=detected_lang or KINYARWANDA_CODE,
+                            language_code=canonical_lang,
                             confidence=float(alt.confidence or 0.85),
                         )
                     )

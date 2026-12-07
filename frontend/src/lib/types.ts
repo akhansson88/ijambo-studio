@@ -31,6 +31,9 @@ export interface SpeechStats {
   music_or_silence_trimmed_seconds: number;
   non_kinyarwanda_segments_dropped: number;
   kinyarwanda_cues_kept: number;
+  french_cues_kept?: number;
+  english_cues_kept?: number;
+  dubbed_cues_count?: number;
   estimated_stt_cost_usd: number;
 }
 
@@ -58,8 +61,39 @@ export interface SermonJob {
   cues: SubtitleCue[];
   stats: SpeechStats;
   is_public_demo?: boolean;
+  expires_at?: string | null;
+  youtube_video_id?: string | null;
+  youtube_url?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface YouTubeStatus {
+  configured: boolean;
+  connected: boolean;
+  channel_id: string;
+  channel_title: string;
+  thumbnail: string;
+}
+
+export interface YouTubeUploadPayload {
+  title: string;
+  description: string;
+  privacy_status: "private" | "unlisted" | "public";
+  include_dub: boolean;
+  upload_rw_captions: boolean;
+  upload_en_captions: boolean;
+  tags?: string[];
+}
+
+export interface YouTubeUploadResult {
+  video_id: string;
+  watch_url: string;
+  studio_url: string;
+  captions_uploaded: string[];
+  caption_warnings: string[];
+  include_dub: boolean;
+  job: SermonJob;
 }
 
 export interface UserProfile {

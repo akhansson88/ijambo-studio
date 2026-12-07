@@ -171,3 +171,63 @@ def test_compute_uncovered_speech_gaps_detects_missing_speech_over_music():
     assert len(gaps) == 1
     assert gaps[0][0] == 0.0
     assert 107.5 <= gaps[0][1] <= 109.0
+
+
+def test_multilingual_supported_languages_and_no_dub_for_french_or_english():
+    from app.dubbing import should_dub_cue
+    from app.stt import normalize_supported_language
+
+    assert normalize_supported_language("rw-RW") == "rw-RW"
+    assert normalize_supported_language("rn-BI") == "rw-RW"
+    assert normalize_supported_language("fr-FR") == "fr-FR"
+    assert normalize_supported_language("fr-CA") == "fr-FR"
+    assert normalize_supported_language("en-US") == "en-US"
+    assert normalize_supported_language("en-GB") == "en-US"
+    assert normalize_supported_language("sw-KE") is None
+    assert normalize_supported_language("es-ES") is None
+
+    rw_cue = SubtitleCue(
+        id="c_rw", index=1, start=1.0, end=4.0,
+        rw="Imana ishimwe cyane.", en="Praise be to God.",
+        detected_language="rw-RW",
+    )
+    fr_cue = SubtitleCue(
+        id="c_fr", index=2, start=4.2, end=7.0,
+        rw="Que Dieu vous bénisse abondamment.", en="May God bless you abundantly.",
+        detected_language="fr-FR",
+    )
+    en_cue = SubtitleCue(
+        id="c_en", index=3, start=7.2, end=10.0,
+        rw="Welcome to Nkunda Gospel.", en="Welcome to Nkunda Gospel.",
+        detected_language="en-US",
+    )
+    assert should_dub_cue(rw_cue) is True
+    assert should_dub_cue(fr_cue) is False
+    assert should_dub_cue(en_cue) is False
+
+
+def test_segment_words_splits_on_language_transition():
+    words = [
+        TimedWord("Imana", 0.5, 0.9, language_code="rw-RW"),
+        TimedWord("ishimwe.", 0.95, 1.4, language_code="rw-RW"),
+        TimedWord("Merci", 1.5, 1.9, language_code="fr-FR"),
+        TimedWord("Seigneur.", 1.95, 2.5, language_code="fr-FR"),
+        TimedWord("Thank", 2.6, 3.0, language_code="en-US"),
+        TimedWord("you", 3.05, 3.3, language_code="en-US"),
+        TimedWord("Jesus.", 3.35, 3.9, language_code="en-US"),
+    ]
+    cues = segment_words_to_cues(words)
+    assert len(cues) == 3
+    assert cues[0].detected_language == "rw-RW"
+    assert cues[1].detected_language == "fr-FR"
+    assert cues[2].detected_language == "en-US"
+
+
+def test_24h_expiry_helpers():
+    from app.firebase_store import is_iso_expired, utc_plus_hours_iso
+
+    future_iso = utc_plus_hours_iso(24)
+    past_iso = utc_plus_hours_iso(-1)
+    assert is_iso_expired(future_iso) is False
+    assert is_iso_expired(past_iso) is True
+    assert is_iso_expired(None) is False

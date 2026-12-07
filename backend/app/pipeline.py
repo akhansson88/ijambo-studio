@@ -9,8 +9,9 @@ import tempfile
 from collections import defaultdict
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
-from .dubbing import generate_synced_dub_track
-from .firebase_store import get_store
+from .config import get_settings
+from .dubbing import generate_synced_dub_track, should_dub_cue
+from .firebase_store import get_store, utc_plus_hours_iso
 from .llm import recover_uncovered_speech_cues, run_two_pass_cleanup_and_translation
 from .media import (
     download_youtube_video,
@@ -98,10 +99,10 @@ def run_sermon_pipeline_sync(
     2. Audio Prep: FFmpeg 16kHz Mono (-ac 1) + Music-Robust Conditioning + Silero VAD.
     3. Upload mono audio to GCS -> Google Cloud Speech-to-Text V2 BatchRecognize
        (multi-language rw-RW filter) -> mandatory auto-delete of staging GCS object.
-    4. Cue segmentation (<=42 chars/line, 2 lines, 1.2s-6.5s, zero overlap).
-    5. Two-Pass LLM (Pass 1 strict Kinyarwanda filter & proofreading, Pass 2 English translation).
-    6. Optional Gemini TTS English Auto-Dubbing track stitched to exact original timestamps.
-    7. Upload final video, _rw.srt, _en.srt, and dub_en.mp3 to Firebase Storage & save Firestore job.
+    4. Cue segmentation (<=42 chars/line, 2 lines, 1.2s-6.5s, zero overlap, split on language change).
+    5. Two-Pass LLM (Pass 1 strict RW/FR/EN speech filter & proofreading, Pass 2 English translation).
+    6. Optional Ijambo Auto-Dub English voiceover stitched to exact timestamps (Kinyarwanda cues ONLY; French & English keep original voice).
+    7. Upload final video, _rw.srt, _en.srt, and dub_en.mp3 to storage (24h auto-delete for user jobs, permanent demos/ prefix for showcase examples).
     """
     store = get_store()
     job = store.get_job(job_id)
@@ -190,11 +191,11 @@ def run_sermon_pipeline_sync(
             job,
             JobStage.cleaning_translating,
             56,
-            "Grouping Kinyarwanda timestamps into YouTube-compliant subtitle cues...",
+            "Grouping Kinyarwanda, French & English timestamps into YouTube-compliant subtitle cues...",
         )
         raw_cues = segment_words_to_cues(stt_result.words)
 
-        # Stage 4: Two-Pass Gemini Cleanup & Translation
+        # Stage 4: Two-Pass Cleanup & Translation (RW/FR/EN detected; music/singing removed)
         def _llm_progress(msg: str, pct: int) -> None:
             _update_job_progress(job, JobStage.cleaning_translating, pct, msg)
 
@@ -244,12 +245,12 @@ def run_sermon_pipeline_sync(
             except Exception as dub_err:
                 logger.error("Ijambo Auto-Dub failed (subtitles preserved): %s", dub_err)
 
-        # Stage 6: Serialize & Validate YouTube SRTs + Upload Artifacts to Firebase Storage
+        # Stage 6: Serialize & Validate YouTube SRTs + Upload Artifacts (24h auto-delete for users, permanent for demos)
         _update_job_progress(
             job,
             JobStage.saving_firebase,
             93,
-            "Validating YouTube .SRT files and saving video, captions & dubbing to Firebase...",
+            "Validating YouTube .SRT files and preparing 24-hour download & YouTube upload package...",
         )
         srt_rw = serialize_srt(final_cues, track="rw")
         srt_en = serialize_srt(final_cues, track="en")
@@ -259,7 +260,16 @@ def run_sermon_pipeline_sync(
         if not ok_rw or not ok_en:
             logger.warning("SRT validation warnings: rw=%s en=%s", errs_rw, errs_en)
 
-        base_storage_prefix = f"users/{job.uid}/videos/{job.id}"
+        base_storage_prefix = (
+            f"demos/{job.id}"
+            if job.is_public_demo
+            else f"users/{job.uid}/videos/{job.id}"
+        )
+        job.expires_at = (
+            None
+            if job.is_public_demo
+            else utc_plus_hours_iso(get_settings().video_retention_hours)
+        )
         video_storage_path = f"{base_storage_prefix}/source.mp4"
         job.video_storage_path = video_storage_path
         job.video_url = store.upload_media_file(
@@ -279,21 +289,55 @@ def run_sermon_pipeline_sync(
                 dub_mp3_path, dub_storage_path, content_type="audio/mpeg"
             )
 
+        rw_kept = sum(
+            1
+            for c in final_cues
+            if (c.detected_language or "rw-RW").lower().startswith(("rw", "rn", "kin"))
+        )
+        fr_kept = sum(
+            1
+            for c in final_cues
+            if (c.detected_language or "").lower().startswith("fr")
+        )
+        en_kept = sum(
+            1
+            for c in final_cues
+            if (c.detected_language or "").lower().startswith("en")
+        )
+        dubbed_count = (
+            sum(1 for c in final_cues if should_dub_cue(c))
+            if job.dub_audio_url
+            else 0
+        )
+
         job.stats = SpeechStats(
             total_video_seconds=round(duration, 2),
             speech_seconds_detected=prepared.speech_seconds,
             music_or_silence_trimmed_seconds=prepared.trimmed_seconds,
             non_kinyarwanda_segments_dropped=stt_result.dropped_non_rw_segments + llm_dropped,
-            kinyarwanda_cues_kept=len(final_cues),
+            kinyarwanda_cues_kept=rw_kept,
+            french_cues_kept=fr_kept,
+            english_cues_kept=en_kept,
+            dubbed_cues_count=dubbed_count,
             estimated_stt_cost_usd=stt_result.estimated_cost_usd,
         )
+
+        lang_bits = [f"{rw_kept} Kinyarwanda"]
+        if fr_kept:
+            lang_bits.append(f"{fr_kept} French")
+        if en_kept:
+            lang_bits.append(f"{en_kept} English")
 
         _update_job_progress(
             job,
             JobStage.ready,
             100,
-            f"Ready: {len(final_cues)} verified Kinyarwanda cues translated"
-            + (" with Ijambo Auto-Dub." if job.dub_audio_url else "."),
+            f"Ready: {len(final_cues)} cues ({', '.join(lang_bits)})"
+            + (
+                f" with Ijambo Auto-Dub ({dubbed_count} RW cues dubbed; FR/EN kept original)."
+                if job.dub_audio_url
+                else "."
+            ),
         )
         return job
 

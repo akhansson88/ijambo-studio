@@ -25,6 +25,7 @@ interface LandingPageProps {
   plans: PlanTier[];
   voices: GeminiVoice[];
   demoJob: SermonJob | null;
+  demoJobs?: SermonJob[];
   onStartFree: () => void;
   onOpenStudio: () => void;
 }
@@ -33,12 +34,17 @@ export function LandingPage({
   plans,
   voices,
   demoJob,
+  demoJobs = [],
   onStartFree,
   onOpenStudio,
 }: LandingPageProps) {
   const { t } = useLanguage();
   const { firebaseUser } = useAuth();
   const [sermonsPerMonth, setSermonsPerMonth] = useState(6);
+  const allDemos = demoJobs.length > 0 ? demoJobs : demoJob ? [demoJob] : [];
+  const [selectedDemoId, setSelectedDemoId] = useState<string>("");
+  const activeDemo =
+    allDemos.find((d) => d.id === selectedDemoId) || allDemos[0] || null;
 
   // Interactive Ministry ROI math (anchoring $220 avg freelance translator vs $29 Ministry plan)
   const freelanceCost = sermonsPerMonth * 220;
@@ -174,12 +180,42 @@ export function LandingPage({
             </div>
           </div>
 
-          {demoJob ? (
-            <ReviewEditor job={demoJob} voices={voices} readOnlyDemo />
+          {allDemos.length > 1 && (
+            <div className="mb-7 flex flex-wrap items-center justify-center gap-3">
+              {allDemos.map((d) => {
+                const isSelected = activeDemo?.id === d.id;
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => setSelectedDemoId(d.id)}
+                    className={`flex items-center gap-2.5 rounded-2xl border px-4 py-2.5 text-left text-xs font-bold transition ${
+                      isSelected
+                        ? "border-gold-400 bg-gold-500/15 text-white shadow-lg shadow-gold-500/15"
+                        : "border-white/10 bg-obsidian-950/80 text-slate-300 hover:border-gold-500/40 hover:text-white"
+                    }`}
+                  >
+                    <Play
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        isSelected ? "text-gold-400" : "text-slate-500"
+                      }`}
+                    />
+                    <span className="max-w-[280px] truncate">{d.title}</span>
+                    <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-mono text-gold-300">
+                      {d.cues?.length || 0} cues
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {activeDemo ? (
+            <ReviewEditor job={activeDemo} voices={voices} readOnlyDemo />
           ) : (
             <div className="rounded-3xl border border-gold-500/25 bg-obsidian-950/70 p-10 text-center">
               <p className="text-sm text-slate-300">
-                Live processed sermon demo loads directly from Firebase Storage. Sign in to process your own Kinyarwanda sermon now!
+                Live processed sermon examples load directly from our studio. Sign in to process your own Kinyarwanda, French &amp; English sermon now!
               </p>
             </div>
           )}

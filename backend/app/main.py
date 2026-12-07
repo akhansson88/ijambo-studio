@@ -2,24 +2,33 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlencode
 
 from fastapi import (
+    BackgroundTasks,
     Depends,
     FastAPI,
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 
 from .auth import AuthenticatedUser, get_current_user
 from .billing import (
@@ -29,8 +38,13 @@ from .billing import (
     handle_stripe_webhook,
 )
 from .config import get_settings
-from .dubbing import AVAILABLE_GEMINI_VOICES, generate_synced_dub_track
-from .firebase_store import get_store
+from .dubbing import (
+    AVAILABLE_GEMINI_VOICES,
+    generate_synced_dub_track,
+    render_export_mp4,
+    should_dub_cue,
+)
+from .firebase_store import get_store, is_iso_expired
 from .llm import retranslate_single_cue
 from .media import probe_media_duration
 from .models import (
@@ -45,9 +59,20 @@ from .models import (
     SermonJob,
     UpdateCuesRequest,
     YoutubeJobRequest,
+    YouTubeUploadRequest,
 )
 from .pipeline import broker, run_sermon_pipeline_sync
 from .srt import estimate_credits, normalize_cue_timings, serialize_srt
+from .youtube_upload import (
+    build_youtube_auth_url,
+    exchange_code_for_tokens,
+    fetch_channel_info,
+    is_youtube_oauth_configured,
+    refresh_access_token,
+    upload_caption_to_youtube,
+    upload_video_to_youtube,
+    verify_oauth_state,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -75,6 +100,8 @@ def health():
         "firebase_connected": store.is_firebase,
         "gcp_project": settings.gcp_project_id,
         "stripe_configured": bool(settings.stripe_secret_key),
+        "youtube_oauth_configured": is_youtube_oauth_configured(),
+        "video_retention_hours": settings.video_retention_hours,
     }
 
 
@@ -112,10 +139,13 @@ def estimate_cost(req: CostEstimateRequest):
 @app.get("/api/public/demo")
 def get_public_demo():
     store = get_store()
-    demo = store.get_public_demo_job()
-    if not demo:
-        return {"demo": None}
-    return {"demo": demo.model_dump()}
+    demos = store.list_public_demo_jobs()
+    if not demos:
+        return {"demo": None, "demos": []}
+    return {
+        "demo": demos[0].model_dump(),
+        "demos": [d.model_dump() for d in demos],
+    }
 
 
 @app.get("/api/me")
@@ -264,9 +294,16 @@ def list_user_jobs(user: AuthenticatedUser = Depends(get_current_user)):
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str, user: AuthenticatedUser = Depends(get_current_user)):
-    job = get_store().get_job(job_id)
+    store = get_store()
+    job = store.get_job(job_id)
     if not job or (job.uid != user.uid and not job.is_public_demo):
         raise HTTPException(status_code=404, detail="Job not found.")
+    if not job.is_public_demo and is_iso_expired(job.expires_at):
+        store.purge_expired_job(job)
+        raise HTTPException(
+            status_code=410,
+            detail="This video expired after 24 hours and was automatically deleted to save storage.",
+        )
     return {"job": job.model_dump()}
 
 
@@ -302,8 +339,10 @@ def update_job_cues(
     normalized = normalize_cue_timings(req.cues)
     job.cues = normalized
 
-    # Re-persist updated YouTube SRT files in Firebase Storage
-    base_prefix = f"users/{job.uid}/videos/{job.id}"
+    # Re-persist updated YouTube SRT files in storage
+    base_prefix = (
+        f"demos/{job.id}" if job.is_public_demo else f"users/{job.uid}/videos/{job.id}"
+    )
     job.srt_rw_url = store.upload_text_file(
         serialize_srt(normalized, track="rw"), f"{base_prefix}/subtitles_rw.srt"
     )
@@ -355,6 +394,12 @@ def regenerate_dub(
     if not job.cues:
         raise HTTPException(status_code=400, detail="No translated cues available to dub.")
 
+    if not any(should_dub_cue(c) for c in job.cues):
+        raise HTTPException(
+            status_code=400,
+            detail="No Kinyarwanda cues to dub — French and English segments stay in their original voice.",
+        )
+
     work_dir = tempfile.mkdtemp(prefix=f"ijambo_redub_{job_id}_")
     try:
         out_mp3 = generate_synced_dub_track(
@@ -364,19 +409,22 @@ def regenerate_dub(
             voice_name=req.voice_name,
         )
         if not out_mp3:
-            raise HTTPException(status_code=500, detail="Failed to synthesize Gemini voiceover.")
+            raise HTTPException(status_code=500, detail="Failed to synthesize Ijambo Auto-Dub voiceover.")
 
-        storage_path = f"users/{job.uid}/videos/{job.id}/dub_en.mp3"
+        base_prefix = (
+            f"demos/{job.id}" if job.is_public_demo else f"users/{job.uid}/videos/{job.id}"
+        )
+        storage_path = f"{base_prefix}/dub_en.mp3"
         job.dub_voice = req.voice_name
         job.dub_storage_path = storage_path
         job.dub_audio_url = store.upload_media_file(
             out_mp3, storage_path, content_type="audio/mpeg"
         )
+        if job.stats:
+            job.stats.dubbed_cues_count = sum(1 for c in job.cues if should_dub_cue(c))
         store.save_job(job)
         return {"job": job.model_dump()}
     finally:
-        import shutil
-
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
@@ -404,11 +452,84 @@ def export_srt(
     )
 
 
+def _render_job_mp4_to_temp(job: SermonJob, include_dub: bool) -> tuple[str, str, str]:
+    store = get_store()
+    if not job.video_storage_path:
+        raise HTTPException(status_code=404, detail="Video media file is no longer available.")
+
+    work_dir = tempfile.mkdtemp(prefix=f"ijambo_export_{job.id}_")
+    src_mp4 = os.path.join(work_dir, "source.mp4")
+    if not store.download_media_to_path(job.video_storage_path, src_mp4):
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=410,
+            detail="Video file has expired or been removed from temporary 24-hour storage.",
+        )
+
+    dub_mp3: Optional[str] = None
+    if include_dub and job.dub_storage_path:
+        cand = os.path.join(work_dir, "dub_en.mp3")
+        if store.download_media_to_path(job.dub_storage_path, cand):
+            dub_mp3 = cand
+
+    stem = Path(job.filename or job.title or "sermon").stem
+    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in stem).strip("_") or "sermon"
+    suffix = "autodub" if (include_dub and dub_mp3) else "original"
+    out_filename = f"{safe_stem}_{suffix}.mp4"
+    out_mp4 = os.path.join(work_dir, out_filename)
+
+    try:
+        render_export_mp4(
+            source_video_path=src_mp4,
+            dub_mp3_path=dub_mp3,
+            cues=job.cues,
+            out_mp4_path=out_mp4,
+            include_dub=bool(include_dub and dub_mp3),
+        )
+    except Exception as exc:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Failed rendering export MP4: {exc}")
+
+    return work_dir, out_mp4, out_filename
+
+
+@app.get("/api/jobs/{job_id}/export-video")
+def export_video_mp4(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    include_dub: bool = Query(True),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    store = get_store()
+    job = store.get_job(job_id)
+    if not job or (job.uid != user.uid and not job.is_public_demo):
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if not job.is_public_demo and is_iso_expired(job.expires_at):
+        store.purge_expired_job(job)
+        raise HTTPException(status_code=410, detail="Video expired after 24 hours.")
+
+    work_dir, out_mp4, out_filename = _render_job_mp4_to_temp(job, include_dub=include_dub)
+    background_tasks.add_task(shutil.rmtree, work_dir, True)
+    return FileResponse(
+        out_mp4,
+        media_type="video/mp4",
+        filename=out_filename,
+        background=background_tasks,
+    )
+
+
 @app.get("/api/public/demo/export/{lang}")
-def export_demo_srt(lang: str):
+def export_demo_srt(lang: str, job_id: Optional[str] = Query(None)):
     if lang not in ("rw", "en"):
         raise HTTPException(status_code=400, detail="Language track must be 'rw' or 'en'.")
-    demo = get_store().get_public_demo_job()
+    store = get_store()
+    demo = None
+    if job_id:
+        cand = store.get_job(job_id)
+        if cand and cand.is_public_demo:
+            demo = cand
+    if not demo:
+        demo = store.get_public_demo_job()
     if not demo:
         raise HTTPException(status_code=404, detail="Demo sermon not found.")
     srt_content = serialize_srt(demo.cues, track=lang)
@@ -421,14 +542,219 @@ def export_demo_srt(lang: str):
     )
 
 
+@app.get("/api/public/demo/export-video")
+def export_demo_video(
+    background_tasks: BackgroundTasks,
+    job_id: Optional[str] = Query(None),
+    include_dub: bool = Query(True),
+):
+    store = get_store()
+    demo = None
+    if job_id:
+        cand = store.get_job(job_id)
+        if cand and cand.is_public_demo:
+            demo = cand
+    if not demo:
+        demo = store.get_public_demo_job()
+    if not demo:
+        raise HTTPException(status_code=404, detail="Demo sermon not found.")
+    work_dir, out_mp4, out_filename = _render_job_mp4_to_temp(demo, include_dub=include_dub)
+    background_tasks.add_task(shutil.rmtree, work_dir, True)
+    return FileResponse(
+        out_mp4,
+        media_type="video/mp4",
+        filename=out_filename,
+        background=background_tasks,
+    )
+
+
 @app.delete("/api/jobs/{job_id}")
 def delete_job(job_id: str, user: AuthenticatedUser = Depends(get_current_user)):
     store = get_store()
     job = store.get_job(job_id)
     if not job or job.uid != user.uid:
         raise HTTPException(status_code=404, detail="Job not found.")
-    store.delete_job(job_id)
+    store.purge_expired_job(job)
     return {"deleted": True, "id": job_id}
+
+
+# ---------------- Direct YouTube OAuth & Upload ----------------
+
+
+@app.get("/api/youtube/status")
+def youtube_status(user: AuthenticatedUser = Depends(get_current_user)):
+    configured = is_youtube_oauth_configured()
+    tok = get_store().get_youtube_tokens(user.uid)
+    if not tok:
+        return {
+            "configured": configured,
+            "connected": False,
+            "channel_id": "",
+            "channel_title": "",
+            "thumbnail": "",
+        }
+    return {
+        "configured": configured,
+        "connected": True,
+        "channel_id": tok.get("channel_id", ""),
+        "channel_title": tok.get("channel_title", "Connected YouTube Channel"),
+        "thumbnail": tok.get("thumbnail", ""),
+    }
+
+
+@app.get("/api/youtube/auth-url")
+def youtube_auth_url(
+    return_url: Optional[str] = Query(None),
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    try:
+        url = build_youtube_auth_url(
+            uid=user.uid,
+            return_url=return_url or settings.public_frontend_url,
+        )
+        return {"auth_url": url}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/youtube/callback")
+def youtube_oauth_callback(
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+):
+    fallback_ret = settings.public_frontend_url.rstrip("/")
+    ret_base = fallback_ret
+    try:
+        state_data = verify_oauth_state(state or "")
+        ret_base = (state_data.get("ret") or fallback_ret).split("?")[0].rstrip("/")
+    except Exception as exc:
+        if error:
+            return RedirectResponse(f"{fallback_ret}/?{urlencode({'youtube': 'error', 'reason': error})}")
+        return RedirectResponse(f"{fallback_ret}/?{urlencode({'youtube': 'error', 'reason': str(exc)})}")
+
+    if error or not code:
+        return RedirectResponse(
+            f"{ret_base}/?{urlencode({'youtube': 'error', 'reason': error or 'missing_code'})}"
+        )
+
+    uid = state_data.get("uid")
+    if not uid:
+        return RedirectResponse(
+            f"{ret_base}/?{urlencode({'youtube': 'error', 'reason': 'invalid_user'})}"
+        )
+
+    try:
+        tokens = exchange_code_for_tokens(code)
+        ch = fetch_channel_info(tokens["access_token"])
+        tokens.update(ch)
+        get_store().save_youtube_tokens(uid, tokens)
+        return RedirectResponse(f"{ret_base}/?youtube=connected")
+    except Exception as exc:
+        logger.warning("YouTube OAuth callback failed: %s", exc)
+        return RedirectResponse(
+            f"{ret_base}/?{urlencode({'youtube': 'error', 'reason': str(exc)[:180]})}"
+        )
+
+
+@app.post("/api/youtube/disconnect")
+def youtube_disconnect(user: AuthenticatedUser = Depends(get_current_user)):
+    get_store().delete_youtube_tokens(user.uid)
+    return {"disconnected": True}
+
+
+@app.post("/api/jobs/{job_id}/upload-youtube")
+def upload_job_to_youtube(
+    job_id: str,
+    req: YouTubeUploadRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    if not is_youtube_oauth_configured():
+        raise HTTPException(
+            status_code=400,
+            detail="YouTube direct upload is not configured on this server yet.",
+        )
+    store = get_store()
+    job = store.get_job(job_id)
+    if not job or (job.uid != user.uid and not job.is_public_demo):
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if not job.is_public_demo and is_iso_expired(job.expires_at):
+        store.purge_expired_job(job)
+        raise HTTPException(status_code=410, detail="Video expired after 24 hours.")
+
+    tok = store.get_youtube_tokens(user.uid)
+    if not tok:
+        raise HTTPException(
+            status_code=401,
+            detail="Please connect your YouTube account first.",
+        )
+
+    try:
+        fresh_tok = refresh_access_token(tok)
+        if fresh_tok != tok:
+            store.save_youtube_tokens(user.uid, fresh_tok)
+        access_token = fresh_tok["access_token"]
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    work_dir, out_mp4, _ = _render_job_mp4_to_temp(job, include_dub=req.include_dub)
+    try:
+        upload_res = upload_video_to_youtube(
+            access_token=access_token,
+            video_path=out_mp4,
+            title=req.title or job.title,
+            description=req.description
+            or f"{job.title}\n\nSubtitled & translated with Ijambo Studio (https://ijambo-studio.netlify.app).",
+            privacy_status=req.privacy_status,
+            tags=req.tags or ["Ijambo Studio", "Sermon", "Kinyarwanda", "Gospel"],
+        )
+        video_id = upload_res["video_id"]
+        captions_uploaded = []
+        caption_warnings = []
+
+        if req.upload_rw_captions and job.cues:
+            ok, info = upload_caption_to_youtube(
+                access_token=access_token,
+                video_id=video_id,
+                language="rw",
+                name="Kinyarwanda (Original)",
+                srt_content=serialize_srt(job.cues, track="rw"),
+            )
+            if ok:
+                captions_uploaded.append("rw")
+            else:
+                caption_warnings.append(f"rw: {info}")
+
+        if req.upload_en_captions and job.cues:
+            ok, info = upload_caption_to_youtube(
+                access_token=access_token,
+                video_id=video_id,
+                language="en",
+                name="English (Ijambo Studio)",
+                srt_content=serialize_srt(job.cues, track="en"),
+            )
+            if ok:
+                captions_uploaded.append("en")
+            else:
+                caption_warnings.append(f"en: {info}")
+
+        if job.uid == user.uid:
+            job.youtube_video_id = video_id
+            job.youtube_url = upload_res["watch_url"]
+            store.save_job(job)
+
+        return {
+            **upload_res,
+            "captions_uploaded": captions_uploaded,
+            "caption_warnings": caption_warnings,
+            "include_dub": req.include_dub,
+            "job": job.model_dump(),
+        }
+    except Exception as exc:
+        logger.exception("YouTube upload failed for job %s", job_id)
+        raise HTTPException(status_code=502, detail=f"YouTube upload failed: {exc}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 # ---------------- Stripe Live Billing ----------------

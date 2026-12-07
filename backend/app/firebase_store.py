@@ -6,7 +6,7 @@ import os
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -21,6 +21,20 @@ logger = logging.getLogger(__name__)
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def utc_plus_hours_iso(hours: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+
+
+def is_iso_expired(iso_str: Optional[str]) -> bool:
+    if not iso_str:
+        return False
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        return datetime.now(timezone.utc) >= dt
+    except Exception:
+        return False
 
 
 class FirebaseStore:
@@ -110,6 +124,14 @@ class FirebaseStore:
                     reason TEXT NOT NULL,
                     meta TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS youtube_tokens (
+                    uid TEXT PRIMARY KEY,
+                    data TEXT NOT NULL
                 )
                 """
             )
@@ -270,6 +292,8 @@ class FirebaseStore:
         now = utc_now_iso()
         if not job.created_at:
             job.created_at = now
+        if not job.is_public_demo and not job.expires_at:
+            job.expires_at = utc_plus_hours_iso(self._settings.video_retention_hours)
         job.updated_at = now
 
         if self._firebase_ready:
@@ -312,36 +336,133 @@ class FirebaseStore:
                 .stream()
             )
             jobs = [SermonJob.model_validate(d.to_dict()) for d in docs]
-            jobs.sort(key=lambda j: j.created_at or "", reverse=True)
-            return jobs[:limit]
+        else:
+            with self._lock, sqlite3.connect(self._sqlite_path) as conn:
+                rows = conn.execute(
+                    "SELECT data FROM jobs WHERE uid = ? ORDER BY created_at DESC LIMIT ?",
+                    (uid, limit),
+                ).fetchall()
+                jobs = [SermonJob.model_validate_json(r[0]) for r in rows]
 
-        with self._lock, sqlite3.connect(self._sqlite_path) as conn:
-            rows = conn.execute(
-                "SELECT data FROM jobs WHERE uid = ? ORDER BY created_at DESC LIMIT ?",
-                (uid, limit),
-            ).fetchall()
-            return [SermonJob.model_validate_json(r[0]) for r in rows]
+        active: List[SermonJob] = []
+        for j in jobs:
+            if not j.is_public_demo and is_iso_expired(j.expires_at):
+                self.purge_expired_job(j)
+                continue
+            active.append(j)
+        active.sort(key=lambda j: j.created_at or "", reverse=True)
+        return active[:limit]
+
+    def purge_expired_job(self, job: SermonJob) -> None:
+        """Delete expired user video/dub files (>24h old) from storage and Firestore to save hosting space."""
+        for sp in (job.video_storage_path, job.dub_storage_path):
+            if sp and sp.startswith("users/"):
+                self.delete_media_file(sp)
+        self.delete_job(job.id)
 
     def get_public_demo_job(self) -> Optional[SermonJob]:
-        demo = self.get_job(self._settings.demo_job_id)
-        if demo:
-            return demo
+        demos = self.list_public_demo_jobs()
+        return demos[0] if demos else None
+
+    def list_public_demo_jobs(self) -> List[SermonJob]:
+        raw_ids = (self._settings.public_demo_ids or self._settings.demo_job_id).replace("|", ",")
+        ordered_ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
+        found: List[SermonJob] = []
+        seen = set()
+        for did in ordered_ids:
+            job = self.get_job(did)
+            if job:
+                found.append(job)
+                seen.add(did)
+
         if self._firebase_ready:
             docs = (
                 self._db.collection("jobs")
                 .where("is_public_demo", "==", True)
-                .limit(1)
                 .stream()
             )
             for doc in docs:
-                return SermonJob.model_validate(doc.to_dict())
-            return None
+                j = SermonJob.model_validate(doc.to_dict())
+                if j.id not in seen:
+                    found.append(j)
+                    seen.add(j.id)
+        else:
+            with self._lock, sqlite3.connect(self._sqlite_path) as conn:
+                rows = conn.execute(
+                    "SELECT data FROM jobs WHERE is_demo = 1 ORDER BY created_at DESC"
+                ).fetchall()
+                for (raw,) in rows:
+                    j = SermonJob.model_validate_json(raw)
+                    if j.id not in seen:
+                        found.append(j)
+                        seen.add(j.id)
+        return found
 
+    # ---------------- YouTube OAuth Tokens ----------------
+
+    def save_youtube_tokens(self, uid: str, token_data: Dict) -> None:
+        if self._firebase_ready:
+            self._db.collection("youtubeTokens").document(uid).set(token_data)
+            return
+        with self._lock, sqlite3.connect(self._sqlite_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO youtube_tokens (uid, data) VALUES (?, ?)",
+                (uid, json.dumps(token_data)),
+            )
+            conn.commit()
+
+    def get_youtube_tokens(self, uid: str) -> Optional[Dict]:
+        if self._firebase_ready:
+            snap = self._db.collection("youtubeTokens").document(uid).get()
+            return snap.to_dict() if snap.exists else None
         with self._lock, sqlite3.connect(self._sqlite_path) as conn:
             row = conn.execute(
-                "SELECT data FROM jobs WHERE is_demo = 1 ORDER BY created_at DESC LIMIT 1"
+                "SELECT data FROM youtube_tokens WHERE uid = ?", (uid,)
             ).fetchone()
-            return SermonJob.model_validate_json(row[0]) if row else None
+            return json.loads(row[0]) if row else None
+
+    def delete_youtube_tokens(self, uid: str) -> None:
+        if self._firebase_ready:
+            self._db.collection("youtubeTokens").document(uid).delete()
+            return
+        with self._lock, sqlite3.connect(self._sqlite_path) as conn:
+            conn.execute("DELETE FROM youtube_tokens WHERE uid = ?", (uid,))
+            conn.commit()
+
+    def delete_media_file(self, storage_path: str) -> None:
+        if not storage_path:
+            return
+        if self._firebase_ready and self._bucket is not None:
+            try:
+                blob = self._bucket.blob(storage_path)
+                if blob.exists():
+                    blob.delete()
+            except Exception as exc:
+                logger.warning("Could not delete blob %s: %s", storage_path, exc)
+            return
+        local_file = os.path.join(self._settings.local_data_dir, "media", storage_path)
+        if os.path.exists(local_file):
+            try:
+                os.remove(local_file)
+            except OSError:
+                pass
+
+    def download_media_to_path(self, storage_path: str, local_dest: str) -> bool:
+        if not storage_path:
+            return False
+        if self._firebase_ready and self._bucket is not None:
+            blob = self._bucket.blob(storage_path)
+            if not blob.exists():
+                return False
+            blob.download_to_filename(local_dest)
+            return True
+        local_src = os.path.join(self._settings.local_data_dir, "media", storage_path)
+        if os.path.exists(local_src):
+            import shutil
+
+            shutil.copy2(local_src, local_dest)
+            return True
+        return False
 
     def delete_job(self, job_id: str) -> None:
         if self._firebase_ready:

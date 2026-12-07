@@ -14,10 +14,10 @@ interface ProcessingProgressProps {
 const STAGES: { key: JobStage; label: string; icon: React.ReactNode }[] = [
   { key: "audio_prep", label: "Audio Prep & Music VAD", icon: <Cpu className="h-4 w-4" /> },
   { key: "uploading_gcs", label: "Uploading Mono to GCS", icon: <CloudUpload className="h-4 w-4" /> },
-  { key: "transcribing", label: "Transcribing Kinyarwanda", icon: <Mic className="h-4 w-4" /> },
+  { key: "transcribing", label: "Transcribing RW/FR/EN", icon: <Mic className="h-4 w-4" /> },
   { key: "cleaning_translating", label: "Cleaning & Translating", icon: <Languages className="h-4 w-4" /> },
-  { key: "generating_dub", label: "Ijambo Auto-Dub", icon: <Mic className="h-4 w-4" /> },
-  { key: "saving_firebase", label: "Saving to Firebase", icon: <Save className="h-4 w-4" /> },
+  { key: "generating_dub", label: "Ijambo Auto-Dub (RW)", icon: <Mic className="h-4 w-4" /> },
+  { key: "saving_firebase", label: "Preparing 24h Export", icon: <Save className="h-4 w-4" /> },
   { key: "ready", label: "Ready", icon: <CheckCircle2 className="h-4 w-4" /> },
 ];
 

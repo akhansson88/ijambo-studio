@@ -41,6 +41,9 @@ class SpeechStats(BaseModel):
     music_or_silence_trimmed_seconds: float = 0.0
     non_kinyarwanda_segments_dropped: int = 0
     kinyarwanda_cues_kept: int = 0
+    french_cues_kept: int = 0
+    english_cues_kept: int = 0
+    dubbed_cues_count: int = 0
     estimated_stt_cost_usd: float = 0.0
 
 
@@ -70,6 +73,9 @@ class SermonJob(BaseModel):
     cues: List[SubtitleCue] = Field(default_factory=list)
     stats: SpeechStats = Field(default_factory=SpeechStats)
     is_public_demo: bool = False
+    expires_at: Optional[str] = None
+    youtube_video_id: Optional[str] = None
+    youtube_url: Optional[str] = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -150,3 +156,12 @@ class CheckoutRequest(BaseModel):
     plan_id: str
     success_url: Optional[str] = None
     cancel_url: Optional[str] = None
+
+
+class YouTubeUploadRequest(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    privacy_status: str = "unlisted"  # "private" | "unlisted" | "public"
+    include_dub: bool = True
+    upload_rw_subtitles: bool = True
+    upload_en_subtitles: bool = True

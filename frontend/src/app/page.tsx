@@ -19,6 +19,7 @@ export default function HomePage() {
   const [plans, setPlans] = useState<PlanTier[]>([]);
   const [voices, setVoices] = useState<GeminiVoice[]>([]);
   const [demoJob, setDemoJob] = useState<SermonJob | null>(null);
+  const [demoJobs, setDemoJobs] = useState<SermonJob[]>([]);
   const [checkoutBanner, setCheckoutBanner] = useState<string>("");
 
   useEffect(() => {
@@ -31,7 +32,13 @@ export default function HomePage() {
 
     void fetchPublicDemo()
       .then((data) => {
-        if (data.demo) setDemoJob(data.demo);
+        if (data.demos && data.demos.length > 0) {
+          setDemoJobs(data.demos);
+          setDemoJob(data.demos[0]);
+        } else if (data.demo) {
+          setDemoJob(data.demo);
+          setDemoJobs([data.demo]);
+        }
       })
       .catch(() => {});
 
@@ -44,6 +51,17 @@ export default function HomePage() {
         );
         setView("studio");
         void refreshAccount();
+      }
+      const yt = qs.get("youtube");
+      if (yt === "connected") {
+        setCheckoutBanner(
+          "YouTube channel connected! Open any video in your Studio to upload directly with subtitles."
+        );
+        setView("studio");
+      } else if (yt === "error") {
+        const reason = qs.get("reason") || "authorization canceled";
+        setCheckoutBanner(`YouTube connection did not complete (${reason}).`);
+        setView("studio");
       }
     }
   }, [refreshAccount]);
@@ -81,6 +99,7 @@ export default function HomePage() {
           plans={plans}
           voices={voices}
           demoJob={demoJob}
+          demoJobs={demoJobs}
           onStartFree={() => openAuth("signup")}
           onOpenStudio={() => setView("studio")}
         />

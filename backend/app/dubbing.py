@@ -258,6 +258,18 @@ def _fit_clip_to_window(raw_wav: str, fitted_wav: str, max_duration: float) -> f
     return probe_media_duration(fitted_wav)
 
 
+def should_dub_cue(cue: SubtitleCue) -> bool:
+    """
+    Ijambo Auto-Dub ONLY dubs Kinyarwanda/Kirundi/Kinyamulenge cues ("rw-RW").
+    French ("fr-FR") and English ("en-US") speech are subtitled but NEVER dubbed,
+    preserving the speaker's authentic French/English voice in the clip.
+    """
+    if not (cue.en or "").strip():
+        return False
+    lang = (cue.detected_language or "rw-RW").strip().lower()
+    return lang in ("", "rw", "rw-rw", "kin", "rn", "rn-bi")
+
+
 def generate_synced_dub_track(
     cues: List[SubtitleCue],
     total_video_duration: float,
@@ -266,11 +278,11 @@ def generate_synced_dub_track(
     on_status: Optional[Callable[[str, int], None]] = None,
 ) -> Optional[str]:
     """
-    Generate a full-length synchronized English auto-dubbing MP3 track using Gemini TTS.
-    Every English cue group is placed at its exact original video millisecond offset so
-    the web player can toggle Gemini Auto-Dubbing ON/OFF in real time with zero drift.
+    Generate a full-length synchronized English Ijambo Auto-Dub MP3 track.
+    ONLY Kinyarwanda cues are dubbed; French and English cues remain silent on the dub track
+    so the original French/English speech plays through untouched at 100% volume.
     """
-    en_cues = [c for c in cues if (c.en or "").strip()]
+    en_cues = [c for c in cues if should_dub_cue(c)]
     if not en_cues:
         return None
 
@@ -386,3 +398,148 @@ def generate_synced_dub_track(
         pass
 
     return out_mp3
+
+
+def render_export_mp4(
+    source_video_path: str,
+    dub_mp3_path: Optional[str],
+    cues: List[SubtitleCue],
+    out_mp4_path: str,
+    include_dub: bool = True,
+    duck_volume: float = 0.14,
+) -> str:
+    """
+    Produce a standalone downloadable / YouTube-ready MP4:
+    - include_dub=False: fast stream-copied MP4 with original audio intact.
+    - include_dub=True: mixes Ijambo Auto-Dub over original audio using dynamic ducking
+      (original volume ducks to ~14% ONLY during dubbed Kinyarwanda cues and returns to
+      100% during French, English, and non-dubbed segments so French/English speech stays crystal clear).
+    """
+    if not include_dub or not dub_mp3_path or not os.path.exists(dub_mp3_path):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                source_video_path,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                out_mp4_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out_mp4_path
+
+    # Compute exact dubbed intervals (Kinyarwanda cues only), merged when <0.7s apart
+    dubbed_intervals: List[Tuple[float, float]] = []
+    for c in sorted((c for c in cues if should_dub_cue(c)), key=lambda x: x.start):
+        s = max(0.0, float(c.start) - 0.12)
+        e = float(c.end) + 0.12
+        if dubbed_intervals and s <= dubbed_intervals[-1][1] + 0.70:
+            dubbed_intervals[-1] = (dubbed_intervals[-1][0], max(dubbed_intervals[-1][1], e))
+        else:
+            dubbed_intervals.append((s, e))
+
+    if not dubbed_intervals:
+        return render_export_mp4(
+            source_video_path, None, cues, out_mp4_path, include_dub=False
+        )
+
+    # Mix dynamically ducked original audio + dub track in pure Python/numpy (handles unlimited cues cleanly!)
+    import numpy as np
+
+    work_dir = os.path.dirname(out_mp4_path)
+    orig_wav = os.path.join(work_dir, "_exp_orig.wav")
+    dub_wav = os.path.join(work_dir, "_exp_dub.wav")
+    mixed_wav = os.path.join(work_dir, "_exp_mixed.wav")
+
+    try:
+        sr = 44100
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", source_video_path, "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", orig_wav],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", dub_mp3_path, "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", dub_wav],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        with wave.open(orig_wav, "rb") as wf:
+            orig = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+        with wave.open(dub_wav, "rb") as wf:
+            dub = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+
+        n = len(orig)
+        gain = np.ones(n, dtype=np.float32)
+        fade_samples = int(0.18 * sr)
+        for s_sec, e_sec in dubbed_intervals:
+            s_i = max(0, min(n, int(round(s_sec * sr))))
+            e_i = max(0, min(n, int(round(e_sec * sr))))
+            if e_i <= s_i:
+                continue
+            gain[s_i:e_i] = duck_volume
+            # Smooth linear fade-down before and fade-up after dubbed Kinyarwanda span
+            fs = max(0, s_i - fade_samples)
+            if s_i > fs:
+                gain[fs:s_i] = np.minimum(
+                    gain[fs:s_i], np.linspace(1.0, duck_volume, s_i - fs, dtype=np.float32)
+                )
+            fe = min(n, e_i + fade_samples)
+            if fe > e_i:
+                gain[e_i:fe] = np.minimum(
+                    gain[e_i:fe], np.linspace(duck_volume, 1.0, fe - e_i, dtype=np.float32)
+                )
+
+        mixed = orig * gain
+        copy_len = min(n, len(dub))
+        mixed[:copy_len] += dub[:copy_len] * 1.0
+        peak = float(np.max(np.abs(mixed))) if n else 0.0
+        if peak > 0.96:
+            mixed = mixed * (0.94 / peak)
+
+        pcm = np.clip(mixed * 32767.0, -32768, 32767).astype(np.int16)
+        _save_pcm_wav(mixed_wav, pcm.tobytes(), sample_rate=sr)
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                source_video_path,
+                "-i",
+                mixed_wav,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+                "-shortest",
+                out_mp4_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out_mp4_path
+    finally:
+        for p in (orig_wav, dub_wav, mixed_wav):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass

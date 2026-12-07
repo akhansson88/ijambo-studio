@@ -72,33 +72,64 @@ def download_youtube_video(
     """
     Path(out_dir).mkdir(parents=True, exist_ok=True)
 
-    # Probe title first
-    meta_cmd = [
-        "yt-dlp",
-        "--js-runtimes",
-        "node",
-        "--dump-json",
-        "--no-download",
-        youtube_url,
+    # Try multiple YouTube player client strategies (Cloud Run IPs often succeed on android_vr/tv_embedded
+    # even when web client asks for bot verification).
+    strategies = [
+        ["--extractor-args", "youtube:player_client=android_vr"],
+        ["--extractor-args", "youtube:player_client=tv_embedded"],
+        ["--js-runtimes", "node", "--remote-components", "ejs:github"],
+        ["--extractor-args", "youtube:player_client=ios"],
     ]
-    meta_proc = subprocess.run(meta_cmd, capture_output=True, text=True, check=True)
-    meta = json.loads(meta_proc.stdout.splitlines()[0])
-    title = meta.get("title") or "Sermon Video"
+
+    title = "Sermon Video"
+    chosen_args: List[str] = strategies[0]
+    last_err = ""
+    for extra in strategies:
+        meta_cmd = ["yt-dlp", *extra, "--dump-json", "--no-download", youtube_url]
+        meta_proc = subprocess.run(meta_cmd, capture_output=True, text=True)
+        if meta_proc.returncode == 0 and meta_proc.stdout.strip():
+            try:
+                meta = json.loads(meta_proc.stdout.splitlines()[0])
+                title = meta.get("title") or title
+                chosen_args = extra
+                break
+            except Exception:
+                pass
+        last_err = (meta_proc.stderr or meta_proc.stdout or "").strip()[-300:]
+        logger.warning("yt-dlp probe failed with %s: %s", extra, last_err)
 
     raw_path = os.path.join(out_dir, "youtube_source.mp4")
-    dl_cmd = [
-        "yt-dlp",
-        "--js-runtimes",
-        "node",
-        "-f",
-        "134+140/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best",
-        "--merge-output-format",
-        "mp4",
-        "-o",
-        raw_path,
-        youtube_url,
-    ]
-    subprocess.run(dl_cmd, capture_output=True, text=True, check=True)
+    dl_ok = False
+    for extra in [chosen_args] + [s for s in strategies if s != chosen_args]:
+        if os.path.exists(raw_path):
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
+        dl_cmd = [
+            "yt-dlp",
+            *extra,
+            "-f",
+            "134+140/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            raw_path,
+            youtube_url,
+        ]
+        dl_proc = subprocess.run(dl_cmd, capture_output=True, text=True)
+        if dl_proc.returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 10_000:
+            dl_ok = True
+            break
+        last_err = (dl_proc.stderr or dl_proc.stdout or "").strip()[-300:]
+        logger.warning("yt-dlp download failed with %s: %s", extra, last_err)
+
+    if not dl_ok:
+        raise RuntimeError(
+            "YouTube blocked automated server download for this link. "
+            "Please download the MP4 to your device and use 'Upload Video File' instead. "
+            f"(Details: {last_err[:180]})"
+        )
 
     if clip_start is not None or clip_end is not None:
         clipped_path = os.path.join(out_dir, "youtube_clipped.mp4")

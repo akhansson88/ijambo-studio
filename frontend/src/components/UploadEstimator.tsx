@@ -199,7 +199,7 @@ export function UploadEstimator({
 
         <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-300">
           <ShieldCheck className="h-4 w-4" />
-          <span>16 kHz Mono (-ac 1) + Auto GCS Delete</span>
+          <span>RW + FR + EN Subtitles · FR/EN Never Dubbed · 24h Auto-Delete</span>
         </div>
       </div>
 
@@ -338,14 +338,19 @@ export function UploadEstimator({
         </button>
       </div>
 
-      {/* Gemini Auto-Dubbing Option */}
+      {/* Ijambo Auto-Dub Option */}
       <div className="rounded-2xl border border-white/10 bg-obsidian-950/60 p-4 space-y-3">
         <label className="flex cursor-pointer items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Mic className="h-4 w-4 text-gold-400" />
-            <span className="text-sm font-semibold text-white">
-              {t("upload_dub_label")}
-            </span>
+            <div>
+              <span className="text-sm font-semibold text-white">
+                {t("upload_dub_label")}
+              </span>
+              <div className="text-[11px] text-slate-400">
+                Dubs Kinyarwanda speech only — French &amp; English stay in the speaker&apos;s original voice.
+              </div>
+            </div>
           </div>
           <input
             type="checkbox"
