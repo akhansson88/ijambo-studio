@@ -94,7 +94,10 @@ def _call_llm_json(system_prompt: str, user_payload: str) -> dict:
         return {}
     # Strip markdown fences if model ever includes them
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
-    return json.loads(text)
+    parsed = json.loads(text)
+    if isinstance(parsed, list):
+        return {"cues": parsed}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def run_two_pass_cleanup_and_translation(
@@ -296,7 +299,7 @@ Return JSON: {{"en": "translated English text"}}"""
 def compute_uncovered_speech_gaps(
     speech_segments: Sequence[SpeechSegment],
     existing_cues: Sequence[SubtitleCue],
-    min_gap_sec: float = 4.5,
+    min_gap_sec: float = 3.0,
     coverage_pad_sec: float = 1.0,
 ) -> List[Tuple[float, float]]:
     """
@@ -472,8 +475,9 @@ Return ONLY valid JSON:
                 types.Part.from_bytes(data=audio_bytes, mime_type="audio/mpeg"),
                 (
                     f"Clip duration: {dur:.2f} seconds. Glossary: {glossary_str}. "
-                    f"Transcribe all spoken Kinyarwanda in this {dur:.2f}s clip with exact "
-                    f"timestamps (0.0 to {dur:.2f}) and natural English translations."
+                    f"Transcribe all spoken Kinyarwanda (rw-RW), French (fr-FR), and English (en-US) "
+                    f"speech in this {dur:.2f}s clip with exact timestamps (0.0 to {dur:.2f}), "
+                    f"accurate 'lang' tag per cue, and natural English translations."
                 ),
             ],
             config=types.GenerateContentConfig(**cfg_kwargs),
@@ -483,8 +487,11 @@ Return ONLY valid JSON:
             return []
         raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
         parsed = json.loads(raw_text)
+        raw_items = parsed if isinstance(parsed, list) else (parsed.get("cues") or [])
         out: List[SubtitleCue] = []
-        for item in parsed.get("cues") or []:
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
             rw = (item.get("text") or item.get("rw") or "").strip()
             en = (item.get("en") or "").strip()
             raw_lang = (item.get("lang") or "rw-RW").strip().lower()
