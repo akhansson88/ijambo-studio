@@ -299,25 +299,31 @@ def generate_synced_dub_track(
             82,
         )
 
+    # Compute hard stop boundaries from ALL cues (including French/English non-dubbed cues)
+    # so a Kinyarwanda dub segment NEVER bleeds into a following French or English utterance.
+    all_cue_starts = sorted(float(c.start) for c in cues)
+
     # Synthesize with bounded concurrency (respecting Gemini TTS rate limits cleanly)
-    synthesized: List[Tuple[int, float, float, str]] = []
+    synthesized: List[Tuple[int, float, float, float, str]] = []
     max_workers = 3
 
-    def _task(idx: int, start_s: float, end_s: float, text: str) -> Optional[Tuple[int, float, float, str]]:
+    def _task(idx: int, start_s: float, end_s: float, text: str) -> Optional[Tuple[int, float, float, float, str]]:
         raw_wav = os.path.join(dub_dir, f"seg_{idx:04d}_raw.wav")
         fitted_wav = os.path.join(dub_dir, f"seg_{idx:04d}.wav")
         ok = _synthesize_utterance_gemini(text, voice_name=voice_name, out_wav_path=raw_wav)
         if not ok or not os.path.exists(raw_wav):
             return None
-        # Allow segment to extend slightly into following silence if available
-        next_start = groups[idx + 1][0] if idx + 1 < len(groups) else total_video_duration
-        available_window = max(end_s - start_s, (next_start - start_s) - 0.12)
+        # Cap window before the next cue of ANY language (including FR/EN) so original FR/EN speech is 100% untouched
+        next_group_start = groups[idx + 1][0] if idx + 1 < len(groups) else total_video_duration
+        next_any_start = next((s for s in all_cue_starts if s >= end_s - 0.05), total_video_duration)
+        hard_end = min(next_group_start, next_any_start)
+        available_window = max(0.8, (hard_end - start_s) - 0.08)
         _fit_clip_to_window(raw_wav, fitted_wav, max_duration=available_window)
         try:
             os.remove(raw_wav)
         except OSError:
             pass
-        return (idx, start_s, end_s, fitted_wav)
+        return (idx, start_s, end_s, hard_end, fitted_wav)
 
     completed = 0
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -350,16 +356,23 @@ def generate_synced_dub_track(
     total_samples = max(1, int(round((total_video_duration + 0.5) * sample_rate)))
     timeline = np.zeros(total_samples, dtype=np.float32)
 
-    for _, start_s, _, wav_path in synthesized:
+    for _, start_s, _, hard_end, wav_path in synthesized:
         with wave.open(wav_path, "rb") as wf:
             frames = wf.readframes(wf.getnframes())
             clip = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
         pos = int(round(start_s * sample_rate))
         if pos >= total_samples:
             continue
-        end_pos = min(total_samples, pos + len(clip))
+        max_end_pos = min(total_samples, int(round(max(start_s + 0.2, hard_end - 0.04) * sample_rate)))
+        end_pos = min(max_end_pos, pos + len(clip))
         seg_len = end_pos - pos
-        timeline[pos:end_pos] += clip[:seg_len]
+        if seg_len <= 0:
+            continue
+        placed = clip[:seg_len].copy()
+        fade_n = min(int(0.03 * sample_rate), seg_len)
+        if fade_n > 1:
+            placed[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+        timeline[pos:end_pos] += placed
 
     # Soft peak normalize so speech is rich, broadcast-ready, and never clips
     peak = float(np.max(np.abs(timeline)))
