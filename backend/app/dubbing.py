@@ -35,18 +35,76 @@ def _save_pcm_wav(wav_path: str, pcm_bytes: bytes, sample_rate: int = 24000) -> 
         wf.writeframes(pcm_bytes)
 
 
+def _synthesize_utterance_cloud_chirp3(
+    text: str,
+    voice_name: str,
+    out_wav_path: str,
+) -> bool:
+    """
+    Synthesize using Google Cloud TTS Chirp3-HD Gemini Voices (en-US-Chirp3-HD-Charon, etc.),
+    billed directly to GCP without AI Studio prepay limits.
+    """
+    from google.cloud import texttospeech
+
+    tts_client = texttospeech.TextToSpeechClient()
+    chirp_voice = f"en-US-Chirp3-HD-{voice_name}"
+    response = tts_client.synthesize_speech(
+        input=texttospeech.SynthesisInput(text=text),
+        voice=texttospeech.VoiceSelectionParams(
+            language_code="en-US",
+            name=chirp_voice,
+        ),
+        audio_config=texttospeech.AudioConfig(
+            audio_encoding=texttospeech.AudioEncoding.LINEAR16,
+            sample_rate_hertz=24000,
+        ),
+    )
+    if response.audio_content:
+        with open(out_wav_path, "wb") as f:
+            f.write(response.audio_content)
+        return True
+    return False
+
+
 def _synthesize_utterance_gemini(
     text: str,
     voice_name: str,
     out_wav_path: str,
-    retries: int = 3,
+    retries: int = 2,
 ) -> bool:
-    """Generate 24kHz mono PCM speech audio via Gemini TTS (gemini-2.5-flash-preview-tts)."""
+    """
+    Generate 24kHz mono PCM English sermon voiceover using Gemini Voices:
+    tries Gemini TTS (Vertex AI / API key) and seamlessly uses Google Cloud Chirp3-HD
+    Gemini Voices (en-US-Chirp3-HD-Charon / Kore / Fenrir / Aoede / Puck) on GCP billing.
+    """
     settings = get_settings()
-    if not settings.gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured for Gemini auto-dubbing.")
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    # Fast, ultra-reliable path on Google Cloud: Chirp3-HD Gemini Voices
+    if settings.use_vertex_ai and settings.gcp_project_id:
+        for attempt in range(1, retries + 1):
+            try:
+                if _synthesize_utterance_cloud_chirp3(text, voice_name, out_wav_path):
+                    return True
+            except Exception as err:
+                logger.warning(
+                    "Cloud Chirp3-HD Gemini voice attempt %d/%d failed: %s",
+                    attempt,
+                    retries,
+                    err,
+                )
+                if attempt < retries:
+                    time.sleep(1.0 * attempt)
+
+    # Direct Gemini TTS model fallback (if GEMINI_API_KEY or Vertex Gemini TTS is enabled)
+    client = (
+        genai.Client(
+            vertexai=True,
+            project=settings.gcp_project_id,
+            location=settings.vertex_location or "us-central1",
+        )
+        if (settings.use_vertex_ai and settings.gcp_project_id)
+        else genai.Client(api_key=settings.gemini_api_key)
+    )
     prompt = (
         "Read the following English sermon translation clearly, warmly, and naturally "
         "like a live church interpreter, with no preamble or commentary:\n"

@@ -37,8 +37,14 @@ BIBLICAL_KINYARWANDA_TERMS = [
 
 def _get_gemini_client() -> genai.Client:
     settings = get_settings()
+    if settings.use_vertex_ai and settings.gcp_project_id:
+        return genai.Client(
+            vertexai=True,
+            project=settings.gcp_project_id,
+            location=settings.vertex_location or "us-central1",
+        )
     if not settings.gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
+        raise RuntimeError("GEMINI_API_KEY or Vertex AI GCP_PROJECT_ID is not configured.")
     return genai.Client(api_key=settings.gemini_api_key)
 
 
@@ -62,14 +68,20 @@ def _call_llm_json(system_prompt: str, user_payload: str) -> dict:
         return json.loads(resp.choices[0].message.content or "{}")
 
     client = _get_gemini_client()
+    cfg_kwargs = {
+        "system_instruction": system_prompt,
+        "temperature": 0.1,
+        "response_mime_type": "application/json",
+        "max_output_tokens": 8192,
+    }
+    try:
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    except Exception:
+        pass
     response = client.models.generate_content(
         model=settings.gemini_text_model,
         contents=user_payload,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.1,
-            response_mime_type="application/json",
-        ),
+        config=types.GenerateContentConfig(**cfg_kwargs),
     )
     text = (response.text or "").strip()
     if not text:
@@ -83,7 +95,7 @@ def run_two_pass_cleanup_and_translation(
     cues: List[SubtitleCue],
     glossary: Optional[List[str]] = None,
     on_status: Optional[Callable[[str, int], None]] = None,
-    batch_size: int = 35,
+    batch_size: int = 20,
 ) -> Tuple[List[SubtitleCue], int]:
     """
     Stage 4: Two-Pass LLM Pipeline.

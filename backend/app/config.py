@@ -21,17 +21,19 @@ class Settings(BaseSettings):
 
     # Google Cloud & Speech-to-Text V2
     gcp_project_id: str = ""
-    gcp_location: str = "us-central1"
+    gcp_location: str = "us"
     gcs_staging_bucket: str = ""
     firebase_storage_bucket: str = ""
     google_application_credentials: str = ""
-    stt_model: str = "chirp_2"
-    stt_fallback_model: str = "long"
+    stt_model: str = "long"
+    stt_fallback_model: str = "short"
 
     # LLM Provider ("gemini" or "openai")
     llm_provider: str = "gemini"
+    use_vertex_ai: bool = True
+    vertex_location: str = "global"
     gemini_api_key: str = ""
-    gemini_text_model: str = "gemini-2.5-flash"
+    gemini_text_model: str = "gemini-3-flash-preview"
     gemini_tts_model: str = "gemini-2.5-flash-preview-tts"
     gemini_default_voice: str = "Charon"
     openai_api_key: str = ""

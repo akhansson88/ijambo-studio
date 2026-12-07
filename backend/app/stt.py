@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # Secondary church languages configured for multi-language auto-detection
 # so English, French, and Swahili speech can be programmatically identified and excluded.
 KINYARWANDA_CODE = "rw-RW"
-SECONDARY_CHURCH_LANGUAGES = ["en-US", "fr-FR", "sw-KE"]
+SECONDARY_CHURCH_LANGUAGES = ["en-US", "fr-FR"]
 
 
 @dataclass
@@ -177,9 +177,9 @@ def _execute_batch_recognize_with_fallback(
                 language_codes=lang_codes,
                 model=model_name,
                 features=cloud_speech.RecognitionFeatures(
-                    enable_automatic_punctuation=True,
+                    enable_automatic_punctuation=False,
                     enable_word_time_offsets=enable_word_offsets,
-                    enable_word_confidence=enable_word_offsets,
+                    enable_word_confidence=False,
                 ),
             )
             req_kwargs = {
@@ -199,6 +199,12 @@ def _execute_batch_recognize_with_fallback(
             operation = speech_client.batch_recognize(request=request)
             timeout = 1800 if mode == ProcessingMode.standard else 7200
             response = operation.result(timeout=timeout)
+            # Check inline file_result error too (e.g. multi-language rw-RW internal error)
+            fr = response.results.get(gcs_uri) or (
+                next(iter(response.results.values())) if response.results else None
+            )
+            if fr and fr.error and fr.error.message:
+                raise GoogleAPICallError(f"Inline file error: {fr.error.message}")
             logger.info(
                 "STT V2 BatchRecognize succeeded with model=%s langs=%s word_offsets=%s",
                 model_name,

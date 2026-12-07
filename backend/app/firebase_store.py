@@ -371,11 +371,8 @@ class FirebaseStore:
             blob.upload_from_filename(local_path, content_type=content_type)
             from urllib.parse import quote
 
-            encoded_path = quote(storage_path, safe="")
-            return (
-                f"https://firebasestorage.googleapis.com/v0/b/"
-                f"{self._bucket.name}/o/{encoded_path}?alt=media&token={token}"
-            )
+            encoded_path = quote(storage_path, safe="/")
+            return f"https://storage.googleapis.com/{self._bucket.name}/{encoded_path}"
 
         # Local fallback
         dest = os.path.join(self._settings.local_data_dir, "media", storage_path)
@@ -399,11 +396,8 @@ class FirebaseStore:
             blob.upload_from_string(raw, content_type=content_type)
             from urllib.parse import quote
 
-            encoded_path = quote(storage_path, safe="")
-            return (
-                f"https://firebasestorage.googleapis.com/v0/b/"
-                f"{self._bucket.name}/o/{encoded_path}?alt=media&token={token}"
-            )
+            encoded_path = quote(storage_path, safe="/")
+            return f"https://storage.googleapis.com/{self._bucket.name}/{encoded_path}"
 
         dest = os.path.join(self._settings.local_data_dir, "media", storage_path)
         Path(os.path.dirname(dest)).mkdir(parents=True, exist_ok=True)

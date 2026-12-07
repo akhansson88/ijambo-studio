@@ -16,6 +16,7 @@ frontend/.netlify/
 .env
 .env.local
 .env*.local
+.secrets/
 *.json.secret
 service-account*.json
 scratch/
