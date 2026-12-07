@@ -206,14 +206,15 @@ def handle_stripe_webhook(payload: bytes, sig_header: str) -> Dict[str, str]:
     store = get_store()
 
     if settings.stripe_webhook_secret:
-        event = stripe.Webhook.construct_event(
+        event_obj = stripe.Webhook.construct_event(
             payload, sig_header, settings.stripe_webhook_secret
         )
     else:
         import json
 
-        event = stripe.Event.construct_from(json.loads(payload.decode("utf-8")), stripe.api_key)
+        event_obj = stripe.Event.construct_from(json.loads(payload.decode("utf-8")), stripe.api_key)
 
+    event = event_obj.to_dict_recursive() if hasattr(event_obj, "to_dict_recursive") else dict(event_obj)
     event_id = event["id"]
     event_type = event["type"]
 
@@ -256,7 +257,8 @@ def handle_stripe_webhook(payload: bytes, sig_header: str) -> Dict[str, str]:
         user = store.find_user_by_stripe_customer(customer_id)
         if not user and sub_id:
             try:
-                sub = stripe.Subscription.retrieve(sub_id)
+                sub_obj = stripe.Subscription.retrieve(sub_id)
+                sub = sub_obj.to_dict_recursive() if hasattr(sub_obj, "to_dict_recursive") else dict(sub_obj)
                 uid = (sub.get("metadata") or {}).get("firebase_uid")
                 if uid:
                     user = store.get_user(uid)
