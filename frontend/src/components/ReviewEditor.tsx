@@ -240,9 +240,9 @@ export function ReviewEditor({
       const res = await regenerateDubApi(idToken, job.id, selectedVoice);
       onJobUpdated?.(res.job);
       setDubEnabled(true);
-      setToast(`Gemini AI voiceover regenerated with ${selectedVoice} and saved to Firebase.`);
+      setToast(`Ijambo Auto-Dub regenerated with ${selectedVoice} and saved.`);
     } catch (err) {
-      setToast(err instanceof Error ? err.message : "Failed regenerating Gemini dub.");
+      setToast(err instanceof Error ? err.message : "Failed regenerating Ijambo Auto-Dub.");
     } finally {
       setRedubbing(false);
     }
@@ -397,7 +397,7 @@ export function ReviewEditor({
                 </div>
               </div>
               <div className="rounded-xl bg-obsidian-950/70 p-2.5">
-                <div className="text-slate-400">Gemini Voice</div>
+                <div className="text-slate-400">Ijambo Auto-Dub Voice</div>
                 <div className="mt-0.5 font-bold text-white">
                   {job.dub_audio_url ? job.dub_voice || "Charon" : "Off"}
                 </div>

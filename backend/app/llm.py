@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
-from typing import Callable, Dict, List, Optional, Tuple
+import subprocess
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from google import genai
 from google.genai import types
 
 from .config import get_settings
+from .media import SpeechSegment
 from .models import SubtitleCue
 from .srt import normalize_cue_timings, wrap_caption_lines
 
@@ -265,3 +271,244 @@ Return JSON: {{"en": "translated English text"}}"""
     data = _call_llm_json(system_prompt, payload)
     en_text = (data.get("en") or "").strip()
     return wrap_caption_lines(en_text)
+
+
+def compute_uncovered_speech_gaps(
+    speech_segments: Sequence[SpeechSegment],
+    existing_cues: Sequence[SubtitleCue],
+    min_gap_sec: float = 4.5,
+    coverage_pad_sec: float = 1.0,
+) -> List[Tuple[float, float]]:
+    """
+    Identify speech intervals detected by VAD where Speech-to-Text V2 returned
+    no subtitles (common when a preacher speaks over soft church piano/keyboard,
+    worship pads, hall reverb, or congregation cheers).
+    Returns sorted list of (gap_start, gap_end) in original video seconds.
+    """
+    if not speech_segments:
+        return []
+
+    # Merge nearby VAD segments into continuous speech spans
+    spans: List[List[float]] = []
+    for seg in sorted(speech_segments, key=lambda s: (s.orig_start, s.orig_end)):
+        s, e = float(seg.orig_start), float(seg.orig_end)
+        if e <= s:
+            continue
+        if spans and s - spans[-1][1] <= 2.0:
+            spans[-1][1] = max(spans[-1][1], e)
+        else:
+            spans.append([s, e])
+
+    # Subtract already-covered cue intervals
+    covered = sorted(
+        (max(0.0, float(c.start) - coverage_pad_sec), float(c.end) + coverage_pad_sec)
+        for c in existing_cues
+        if (c.rw or "").strip()
+    )
+
+    uncovered: List[Tuple[float, float]] = []
+    for span_s, span_e in spans:
+        remaining = [(span_s, span_e)]
+        for cov_s, cov_e in covered:
+            next_rem: List[Tuple[float, float]] = []
+            for rs, re_ in remaining:
+                if cov_e <= rs or cov_s >= re_:
+                    next_rem.append((rs, re_))
+                else:
+                    if cov_s > rs:
+                        next_rem.append((rs, cov_s))
+                    if cov_e < re_:
+                        next_rem.append((cov_e, re_))
+            remaining = next_rem
+            if not remaining:
+                break
+        for rs, re_ in remaining:
+            if (re_ - rs) >= min_gap_sec:
+                uncovered.append((round(rs, 3), round(re_, 3)))
+
+    return uncovered
+
+
+def recover_uncovered_speech_cues(
+    raw_mono_wav_path: str,
+    speech_segments: Sequence[SpeechSegment],
+    existing_cues: Sequence[SubtitleCue],
+    work_dir: str,
+    glossary: Optional[List[str]] = None,
+    chunk_sec: float = 30.0,
+    on_status: Optional[Callable[[str, int], None]] = None,
+) -> Tuple[List[SubtitleCue], int]:
+    """
+    Hybrid Music-Robust Recovery Pass:
+    Whenever Google Cloud Speech-to-Text V2 drops speech due to church keyboard/music pads,
+    clapping, or hall reverb, slice every uncovered VAD speech gap into tight 30-second
+    chunks and run multimodal Kinyarwanda-only transcription + natural English translation
+    anchored directly to the original audio timeline.
+    Returns (merged_and_normalized_cues, recovered_cue_count).
+    """
+    gaps = compute_uncovered_speech_gaps(speech_segments, existing_cues)
+    if not gaps or not raw_mono_wav_path or not os.path.exists(raw_mono_wav_path):
+        return normalize_cue_timings(existing_cues), 0
+
+    settings = get_settings()
+    if settings.llm_provider.lower() == "openai" and not (
+        settings.use_vertex_ai and settings.gcp_project_id
+    ):
+        # Multimodal audio recovery requires Vertex AI / Gemini audio input
+        return normalize_cue_timings(existing_cues), 0
+
+    # Split uncovered gaps into <= 30s chunks for tight timestamp accuracy (< 0.5s drift)
+    chunks: List[Tuple[float, float]] = []
+    for gs, ge in gaps:
+        cursor = gs
+        while cursor < ge - 1.0:
+            cend = min(ge, cursor + chunk_sec)
+            # Avoid tiny tail chunk < 6s by extending previous chunk slightly if possible
+            if (ge - cend) < 6.0 and (ge - cursor) <= chunk_sec + 6.0:
+                cend = ge
+            chunks.append((round(cursor, 3), round(cend, 3)))
+            cursor = cend
+
+    if not chunks:
+        return normalize_cue_timings(existing_cues), 0
+
+    if on_status:
+        on_status(
+            f"Recovering Kinyarwanda speech over background music ({len(chunks)} segments)...",
+            68,
+        )
+
+    glossary_terms = list(dict.fromkeys(BIBLICAL_KINYARWANDA_TERMS + (glossary or [])))
+    glossary_str = ", ".join(glossary_terms)
+
+    sys_prompt = f"""You are a senior native Kinyarwanda / Kirundi / Kinyamulenge sermon transcriptionist and English translator.
+Listen carefully to the ENTIRE audio clip and transcribe ALL spoken Kinyarwanda (or closely related Kirundi/Kinyamulenge) into YouTube-compliant subtitle cues with accurate timestamps relative to the start of THIS clip (0.0 to clip_duration).
+
+STRICT RULES:
+1. Capture EVERY spoken Kinyarwanda sentence from start to finish — even when soft church piano/keyboard, worship pads, reverb, or congregation cheers are playing underneath.
+2. STRICTLY EXCLUDE speech spoken in English, French, Swahili, or other non-Kinyarwanda languages, and exclude pure instrumental music, applause-only stretches, or choir singing without Kinyarwanda preaching. If a short English phrase is quoted inside a Kinyarwanda sentence (like a sermon title), keep the Kinyarwanda sentence intact.
+3. Timestamps MUST match when the speaker actually starts and finishes each phrase in this clip (0.0 <= start < end <= clip_duration). Never overlap cues.
+4. Keep each cue YouTube-readable: 1.2s to 6.5s duration, concise phrasing (<= 84 characters per cue in both "rw" and "en").
+5. Restore clean Kinyarwanda spelling, apostrophes (n'abagabo, y'Imana, ry'Imana, mu izina rya Yesu), and biblical terms: {glossary_str}.
+6. Provide clear, natural, reverent Christian sermon English in "en" for every cue.
+7. If there is NO genuine spoken Kinyarwanda in this clip (only music, silence, or another language), return {{"cues": []}}.
+
+Return ONLY valid JSON:
+{{"cues": [{{"start": 0.5, "end": 4.2, "rw": "...", "en": "..."}}]}}"""
+
+    chunk_dir = os.path.join(work_dir, "recovery_chunks")
+    Path(chunk_dir).mkdir(parents=True, exist_ok=True)
+
+    def _process_chunk(idx: int, c_start: float, c_end: float) -> List[SubtitleCue]:
+        dur = max(0.5, c_end - c_start)
+        mp3_path = os.path.join(chunk_dir, f"gap_{idx:04d}.mp3")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{c_start:.3f}",
+                "-i",
+                raw_mono_wav_path,
+                "-t",
+                f"{dur:.3f}",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "48k",
+                mp3_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        audio_bytes = Path(mp3_path).read_bytes()
+        try:
+            os.remove(mp3_path)
+        except OSError:
+            pass
+
+        client = _get_gemini_client()
+        cfg_kwargs = {
+            "system_instruction": sys_prompt,
+            "temperature": 0.1,
+            "response_mime_type": "application/json",
+            "max_output_tokens": 8192,
+        }
+        try:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        except Exception:
+            pass
+
+        resp = client.models.generate_content(
+            model=settings.gemini_text_model,
+            contents=[
+                types.Part.from_bytes(data=audio_bytes, mime_type="audio/mpeg"),
+                (
+                    f"Clip duration: {dur:.2f} seconds. Glossary: {glossary_str}. "
+                    f"Transcribe all spoken Kinyarwanda in this {dur:.2f}s clip with exact "
+                    f"timestamps (0.0 to {dur:.2f}) and natural English translations."
+                ),
+            ],
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+        raw_text = (resp.text or "").strip()
+        if not raw_text:
+            return []
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
+        parsed = json.loads(raw_text)
+        out: List[SubtitleCue] = []
+        for item in parsed.get("cues") or []:
+            rw = (item.get("rw") or "").strip()
+            en = (item.get("en") or "").strip()
+            if not rw or not en:
+                continue
+            rel_s = max(0.0, min(dur - 0.1, float(item.get("start", 0.0))))
+            rel_e = max(rel_s + 0.4, min(dur, float(item.get("end", rel_s + 2.5))))
+            abs_s = round(c_start + rel_s, 3)
+            abs_e = round(min(c_end, c_start + rel_e), 3)
+            if abs_e <= abs_s + 0.15:
+                continue
+            out.append(
+                SubtitleCue(
+                    id=str(uuid.uuid4())[:8],
+                    index=0,
+                    start=abs_s,
+                    end=abs_e,
+                    rw=wrap_caption_lines(rw),
+                    en=wrap_caption_lines(en),
+                    detected_language="rw-RW",
+                    confidence=0.92,
+                )
+            )
+        return out
+
+    recovered: List[SubtitleCue] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(_process_chunk, idx, cs, ce)
+            for idx, (cs, ce) in enumerate(chunks)
+        ]
+        for fut in as_completed(futures):
+            try:
+                recovered.extend(fut.result())
+            except Exception as err:
+                logger.warning("Speech gap recovery chunk failed: %s", err)
+
+    if not recovered:
+        return normalize_cue_timings(existing_cues), 0
+
+    # Keep all existing cues and add recovered cues that don't heavily overlap an existing cue
+    merged: List[SubtitleCue] = list(existing_cues)
+    for rc in sorted(recovered, key=lambda c: c.start):
+        overlaps_existing = any(
+            (min(rc.end, ec.end) - max(rc.start, ec.start)) > 0.6
+            for ec in existing_cues
+        )
+        if not overlaps_existing:
+            merged.append(rc)
+
+    merged.sort(key=lambda c: (c.start, c.end))
+    return normalize_cue_timings(merged), len(recovered)

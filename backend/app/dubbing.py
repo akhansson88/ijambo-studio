@@ -283,7 +283,7 @@ def generate_synced_dub_track(
 
     if on_status:
         on_status(
-            f"Generating Gemini AI voiceover ({voice_name}) for {len(groups)} spoken segments...",
+            f"Generating Ijambo Auto-Dub voiceover ({voice_name}) for {len(groups)} spoken segments...",
             82,
         )
 
@@ -321,7 +321,7 @@ def generate_synced_dub_track(
             if on_status and completed % max(1, len(groups) // 5) == 0:
                 pct = min(92, 82 + int((completed / len(groups)) * 10))
                 on_status(
-                    f"Generating Gemini AI voiceover ({completed}/{len(groups)} segments)...",
+                    f"Generating Ijambo Auto-Dub voiceover ({completed}/{len(groups)} segments)...",
                     pct,
                 )
 

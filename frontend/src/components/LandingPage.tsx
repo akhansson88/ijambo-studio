@@ -404,7 +404,7 @@ export function LandingPage({
           </div>
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            <span>Powered by Google Cloud Speech-to-Text V2 · Gemini AI · Firebase · Stripe</span>
+            <span>Ijambo Studio · Ijambo Auto-Dub · Built for Churches Worldwide</span>
           </div>
         </div>
       </footer>

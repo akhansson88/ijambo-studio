@@ -11,7 +11,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from .dubbing import generate_synced_dub_track
 from .firebase_store import get_store
-from .llm import run_two_pass_cleanup_and_translation
+from .llm import recover_uncovered_speech_cues, run_two_pass_cleanup_and_translation
 from .media import (
     download_youtube_video,
     extract_mono_speech_audio,
@@ -203,9 +203,25 @@ def run_sermon_pipeline_sync(
             glossary=job.glossary,
             on_status=_llm_progress,
         )
+
+        # Stage 4b: Music-Robust Gap Recovery (recovers any VAD speech dropped by STT over church keyboard/reverb)
+        final_cues, recovered_count = recover_uncovered_speech_cues(
+            raw_mono_wav_path=prepared.raw_mono_wav_path,
+            speech_segments=prepared.segments,
+            existing_cues=final_cues,
+            work_dir=work_dir,
+            glossary=job.glossary,
+            on_status=_llm_progress,
+        )
+        if recovered_count:
+            logger.info(
+                "Recovered %d additional Kinyarwanda cues over background music for job %s",
+                recovered_count,
+                job.id,
+            )
         job.cues = final_cues
 
-        # Stage 5: Optional Gemini Auto-Dubbing
+        # Stage 5: Optional Ijambo Auto-Dub
         dub_mp3_path: Optional[str] = None
         if job.enable_dubbing and final_cues:
             def _dub_progress(msg: str, pct: int) -> None:
@@ -215,7 +231,7 @@ def run_sermon_pipeline_sync(
                 job,
                 JobStage.generating_dub,
                 80,
-                f"Synthesizing Gemini AI English voiceover ({job.dub_voice})...",
+                f"Synthesizing Ijambo Auto-Dub English voiceover ({job.dub_voice})...",
             )
             try:
                 dub_mp3_path = generate_synced_dub_track(
@@ -226,7 +242,7 @@ def run_sermon_pipeline_sync(
                     on_status=_dub_progress,
                 )
             except Exception as dub_err:
-                logger.error("Gemini dubbing failed (subtitles preserved): %s", dub_err)
+                logger.error("Ijambo Auto-Dub failed (subtitles preserved): %s", dub_err)
 
         # Stage 6: Serialize & Validate YouTube SRTs + Upload Artifacts to Firebase Storage
         _update_job_progress(
@@ -277,7 +293,7 @@ def run_sermon_pipeline_sync(
             JobStage.ready,
             100,
             f"Ready: {len(final_cues)} verified Kinyarwanda cues translated"
-            + (" with Gemini AI dubbing." if job.dub_audio_url else "."),
+            + (" with Ijambo Auto-Dub." if job.dub_audio_url else "."),
         )
         return job
 

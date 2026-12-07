@@ -85,7 +85,7 @@ export function StudioDashboard({ plans, voices }: StudioDashboardProps) {
             {t("studio_title")} · {profile?.display_name || profile?.email}
           </h1>
           <p className="mt-0.5 text-xs text-slate-400">
-            Videos, dual .SRT tracks & Gemini dubbing audio are safely archived in your Firebase account.
+            Videos, dual .SRT tracks & Ijambo Auto-Dub audio are safely archived in your account.
           </p>
         </div>
 
@@ -236,7 +236,7 @@ export function StudioDashboard({ plans, voices }: StudioDashboardProps) {
                             {job.dub_audio_url && (
                               <span className="inline-flex items-center gap-1 rounded-full bg-gold-500/15 px-2 py-0.5 text-[10px] font-bold text-gold-300">
                                 <Headphones className="h-3 w-3" />
-                                Gemini Dub
+                                Ijambo Auto-Dub
                               </span>
                             )}
                           </div>

@@ -148,9 +148,26 @@ def test_vad_compact_to_original_timestamp_mapping():
 
 def test_credit_estimation_standard_vs_dynamic():
     std_total, dub_addon = estimate_credits(600, "standard", enable_dubbing=True)
-    assert std_total == 20  # 10 min STT + 10 min Gemini Dub
+    assert std_total == 20  # 10 min STT + 10 min Ijambo Auto-Dub
     assert dub_addon == 10
 
     dyn_total, dyn_dub = estimate_credits(600, "dynamic_batch", enable_dubbing=False)
     assert dyn_total == 5  # 0.5 credits/min in economy mode
     assert dyn_dub == 0
+
+
+def test_compute_uncovered_speech_gaps_detects_missing_speech_over_music():
+    from app.llm import compute_uncovered_speech_gaps
+
+    segments = [
+        SpeechSegment(orig_start=0.0, orig_end=109.0, compact_start=0.0, compact_end=109.0),
+        SpeechSegment(orig_start=109.0, orig_end=180.0, compact_start=109.5, compact_end=180.5),
+    ]
+    existing = [
+        SubtitleCue(id="c1", index=1, start=109.2, end=145.0, rw="Nshimiye ubuyobozi.", en="I thank leadership."),
+        SubtitleCue(id="c2", index=2, start=145.0, end=179.6, rw="Dukeneye ihishurirwa.", en="We need revelation."),
+    ]
+    gaps = compute_uncovered_speech_gaps(segments, existing, min_gap_sec=4.5)
+    assert len(gaps) == 1
+    assert gaps[0][0] == 0.0
+    assert 107.5 <= gaps[0][1] <= 109.0

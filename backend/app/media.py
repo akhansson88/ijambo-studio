@@ -172,8 +172,8 @@ def extract_mono_speech_audio(video_path: str, work_dir: str) -> PreparedAudio:
         check=True,
     )
 
-    # Voice-band conditioned 16 kHz mono WAV for music-robust VAD + noisy-sermon clarity:
-    # Removes sub-100Hz organ/bass, trims high cymbal shimmer, reduces stationary pad noise, normalizes voice.
+    # Gentle voice-band conditioning for 16 kHz mono audio:
+    # Avoid destructive FFT subtraction (afftdn) which can smear speech over soft church keyboard pads.
     subprocess.run(
         [
             "ffmpeg",
@@ -181,7 +181,7 @@ def extract_mono_speech_audio(video_path: str, work_dir: str) -> PreparedAudio:
             "-i",
             raw_mono_wav,
             "-af",
-            "highpass=f=110,lowpass=f=7500,afftdn=nf=-22:tn=1,dynaudnorm=f=150:g=13:m=8",
+            "highpass=f=85,lowpass=f=7600,loudnorm=I=-16:TP=-1.5:LRA=11",
             "-ac",
             "1",
             "-ar",
@@ -302,11 +302,11 @@ def map_compact_time_to_original(
 def detect_speech_segments_silero(
     wav_path: str,
     total_duration: float,
-    threshold: float = 0.45,
-    min_speech_sec: float = 0.45,
-    min_silence_sec: float = 0.85,
-    speech_pad_sec: float = 0.30,
-    merge_gap_sec: float = 1.20,
+    threshold: float = 0.35,
+    min_speech_sec: float = 0.40,
+    min_silence_sec: float = 1.80,
+    speech_pad_sec: float = 0.45,
+    merge_gap_sec: float = 1.80,
 ) -> Tuple[List[Tuple[float, float]], bool]:
     """
     Run Silero VAD ONNX model on 16kHz mono WAV.

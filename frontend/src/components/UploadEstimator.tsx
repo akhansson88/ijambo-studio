@@ -291,7 +291,7 @@ export function UploadEstimator({
               {selectedCredits} credits
               {enableDubbing && (
                 <span className="ml-1.5 text-xs font-normal text-slate-400">
-                  (incl. +{estimate.credits_dubbing_addon} Gemini dub)
+                  (incl. +{estimate.credits_dubbing_addon} Ijambo Auto-Dub)
                 </span>
               )}
             </div>

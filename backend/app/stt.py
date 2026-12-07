@@ -82,7 +82,7 @@ def transcribe_kinyarwanda_gcs(
                 else "Standard (Fast)"
             )
             on_status(
-                f"Transcribing Kinyarwanda with Google Cloud Speech-to-Text V2 ({mode_label})...",
+                f"Transcribing Kinyarwanda speech ({mode_label})...",
                 42,
             )
 

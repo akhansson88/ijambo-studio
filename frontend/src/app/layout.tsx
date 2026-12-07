@@ -13,7 +13,7 @@ const plusJakarta = Plus_Jakarta_Sans({
 export const metadata: Metadata = {
   title: "Ijambo Studio — Reach out with the word to new audiences",
   description:
-    "Kinyarwanda-only sermon transcription, YouTube-ready dual-track .SRT subtitles, and Gemini AI English auto-dubbing for Rwandan, Burundian, and Kinyamulenge ministries worldwide.",
+    "Kinyarwanda-only sermon transcription, YouTube-ready dual-track .SRT subtitles, and Ijambo Auto-Dub English voiceover for Rwandan, Burundian, and Kinyamulenge ministries worldwide.",
   icons: {
     icon: "/logo.png",
   },
