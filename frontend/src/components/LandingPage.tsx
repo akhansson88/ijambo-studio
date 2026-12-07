@@ -438,9 +438,17 @@ export function LandingPage({
               <strong className="text-white">{t("brand")}</strong> · {t("motto")}
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            <span>Ijambo Studio · Ijambo Auto-Dub · Built for Churches Worldwide</span>
+          <div className="flex flex-wrap items-center gap-4">
+            <a href="/privacy" className="hover:text-gold-300 transition">
+              Privacy Policy
+            </a>
+            <a href="/terms" className="hover:text-gold-300 transition">
+              Terms of Service
+            </a>
+            <span className="inline-flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              <span>Ijambo Studio · Ijambo Auto-Dub · Built for Churches Worldwide</span>
+            </span>
           </div>
         </div>
       </footer>
