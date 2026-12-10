@@ -9,7 +9,7 @@
 
 ## Architecture
 
-- **Frontend (`/frontend`):** Next.js (App Router), TypeScript, Tailwind CSS — trilingual marketing + studio UI (**English**, **Kinyarwanda**, **French**), Firebase Auth member accounts, Stripe Checkout & Billing Portal, synchronized dual-track subtitle editor, live HTML5 player with **Gemini Auto-Dubbing ON/OFF** toggle, deployed on **Netlify** with server-side Edge Function password protection.
+- **Frontend (`/frontend`):** Next.js (App Router), TypeScript, Tailwind CSS — trilingual marketing + studio UI (**English**, **Kinyarwanda**, **French**), Firebase Auth member accounts, Stripe Checkout & Billing Portal, synchronized dual-track subtitle editor, live HTML5 player with **Gemini Auto-Dubbing ON/OFF** toggle. Static export served at **https://ijambostudio.com** (STRATO web hosting).
 - **Backend (`/backend`):** Python FastAPI on **Google Cloud Run** with background processing workers and live Server-Sent Events (SSE):
   1. **Audio Prep & Billing Protection:** FFmpeg downmixes strictly to `16 kHz` **mono (`-ac 1`)** FLAC so stereo audio never doubles Speech-to-Text costs. Voice-band conditioning (`highpass`/`lowpass`/`afftdn`/`dynaudnorm`) + **Silero VAD (ONNX)** trims worship music, applause, and silence while preserving exact millisecond original video timestamps.
   2. **Kinyarwanda-Only Transcription:** Google Cloud Speech-to-Text V2 `BatchRecognize` (`chirp_2` / `long`, word-level timestamps, Standard `$0.016/min` and Dynamic Batch `$0.003/min` via `DYNAMIC_BATCHING`). Multi-language detection (`rw-RW` + `en-US`, `fr-FR`, `sw-KE`) drops non-Kinyarwanda segments programmatically. Temporary GCS staging audio is **always deleted** in a `finally` block.
